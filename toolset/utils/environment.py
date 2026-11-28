@@ -93,9 +93,13 @@ def fingerprint(env, resources):
     return hashlib.sha256(blob.encode('utf-8')).hexdigest()[:12]
 
 
-def _catalog_versions(fw_root):
+def _catalog_root(fw_root, catalog_root):
+    return catalog_root or os.path.join(fw_root, 'frameworks')
+
+
+def _catalog_versions(fw_root, catalog_root=None):
     try:
-        with open(os.path.join(fw_root, 'frameworks', 'generators.json')) as f:
+        with open(os.path.join(_catalog_root(fw_root, catalog_root), 'generators.json')) as f:
             entries = json.load(f).get('generators', [])
     except (OSError, ValueError, AttributeError):
         return {}
@@ -103,8 +107,8 @@ def _catalog_versions(fw_root):
             if isinstance(e, dict) and e.get('id') and e.get('version')}
 
 
-def _dockerfile_version(fw_root, name):
-    base = os.path.join(fw_root, 'frameworks')
+def _dockerfile_version(fw_root, name, catalog_root=None):
+    base = _catalog_root(fw_root, catalog_root)
     try:
         langs = sorted(os.listdir(base))
     except OSError:
@@ -138,15 +142,16 @@ def _image_info(docker_client, name):
     return image_id, digest
 
 
-def generator_versions(fw_root, names, docker_client=None):
+def generator_versions(fw_root, names, docker_client=None, catalog_root=None):
     """Per-generator version (generators.json, else the dockerfile ARG,
-    else None) plus image id and base image digest when a client is given."""
-    catalog = _catalog_versions(fw_root)
+    else None) plus image id and base image digest when a client is given.
+    `catalog_root` is the selected catalog checkout (default: frameworks/)."""
+    catalog = _catalog_versions(fw_root, catalog_root)
     out = {}
     for name in names:
         version, source = catalog.get(name), 'generators.json'
         if version is None:
-            version = _dockerfile_version(fw_root, name)
+            version = _dockerfile_version(fw_root, name, catalog_root)
             source = 'dockerfile-arg'
         if version is None:
             source = None

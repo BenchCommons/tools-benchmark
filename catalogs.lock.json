@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "default": "ssg",
+  "catalogs": [
+    {
+      "id": "ssg",
+      "repository": "https://github.com/BenchCommons/catalog-ssg",
+      "commit": "0012b37935310768134516f45f3c21c160f8a767",
+      "contract": "built-in",
+      "testTypes": ["datarate"],
+      "runnable": true,
+      "note": "Same commit the frameworks/ submodule pointed at before spec 012. The commit has no catalog.json, so BT uses its built-in ssg manifest."
+    },
+    {
+      "id": "algorithms",
+      "repository": "https://github.com/BenchCommons/catalog-algorithms",
+      "commit": "a866fab2b1919727b60b6289154f6794834d6208",
+      "contract": "none",
+      "testTypes": [],
+      "runnable": false,
+      "reason": "No catalog.json at this commit (spec 010 R-1) and ./ssgberk does not run the algorithm test type yet; tools/run_algorithm.py is a reference driver only."
+    },
+    {
+      "id": "web-frameworks",
+      "repository": "https://github.com/BenchCommons/catalog-web-frameworks",
+      "commit": "f1ee2e3bc81c477966eb5c6b0a70b9c21759e4e2",
+      "contract": "none",
+      "testTypes": [],
+      "runnable": false,
+      "reason": "No catalog.json at this commit and the http test type has no runner in ./ssgberk (spec 010 R-12, BT #29)."
+    }
+  ]
+}

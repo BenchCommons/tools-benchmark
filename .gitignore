@@ -117,3 +117,9 @@ Package.resolved
 .venv/
 .pytest_cache/
 .ruff_cache/
+
+# locked catalog checkouts fetched by tools/catalog_lock.py (spec 012)
+.catalogs/
+
+# a stale local frameworks/ checkout from before spec 012 is not part of the tool
+/frameworks/

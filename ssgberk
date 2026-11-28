@@ -97,6 +97,47 @@ _canonicalize_file_path() {
 SCRIPT_PATH="$(realpath "$0")"
 SCRIPT_ROOT="$(dirname "$SCRIPT_PATH")"
 
+# Catalog source (spec 012): --catalog-dir PATH runs that checkout; otherwise the
+# locked commit of --catalog ID (default: the lock's default, ssg) is fetched into
+# .catalogs/<id> by tools/catalog_lock.py. The checkout is mounted at /catalog.
+CATALOG_DIR=""
+CATALOG_ID=""
+ARGS=()
+NEED_CATALOG=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --catalog-dir)
+      [ $# -ge 2 ] || { echo "ssgberk: --catalog-dir needs a path" >&2; exit 1; }
+      CATALOG_DIR="$2"; shift 2 ;;
+    --catalog-dir=*) CATALOG_DIR="${1#*=}"; shift ;;
+    --catalog)
+      [ $# -ge 2 ] || { echo "ssgberk: --catalog needs an id" >&2; exit 1; }
+      CATALOG_ID="$2"; ARGS+=("$1" "$2"); shift 2 ;;
+    --catalog=*) CATALOG_ID="${1#*=}"; ARGS+=("$1"); shift ;;
+    -h|--help) NEED_CATALOG=0; ARGS+=("$1"); shift ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+
+if [ "$NEED_CATALOG" = 1 ]; then
+  if [ -z "$CATALOG_DIR" ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      echo "ssgberk: python3 is needed on the host to fetch the locked catalog; or pass --catalog-dir PATH" >&2
+      exit 1
+    fi
+    CATALOG_DIR="$(python3 "${SCRIPT_ROOT}/tools/catalog_lock.py" materialize "${CATALOG_ID:-ssg}")" || exit 1
+    # the default catalog is the lock's default; make its id visible to the toolset
+    [ -n "$CATALOG_ID" ] || ARGS+=(--catalog ssg)
+  fi
+  if [ ! -d "$CATALOG_DIR" ]; then
+    echo "ssgberk: catalog directory not found: $CATALOG_DIR" >&2
+    exit 1
+  fi
+  CATALOG_DIR="$(realpath "$CATALOG_DIR")"
+  ARGS+=(--catalog-dir /catalog)
+  CATALOG_MOUNT=(-v "${CATALOG_DIR}:/catalog:ro")
+fi
+
 if ! docker network inspect ssgberk >/dev/null 2>&1; then
   docker network create ssgberk >/dev/null
 fi
@@ -106,4 +147,4 @@ docker build -t ssgberk/toolset - < ${SCRIPT_ROOT}/Dockerfile
 SSGBERK_HOST_CPU="$( (sysctl -n machdep.cpu.brand_string 2>/dev/null || lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p') | head -1)"
 SSGBERK_HOST_OS="$(uname -srm)"
 export SSGBERK_HOST_CPU SSGBERK_HOST_OS
-exec docker run -i ${USE_TTY} -e SSGBERK_HOST_CPU -e SSGBERK_HOST_OS --rm --network ssgberk -v /var/run/docker.sock:/var/run/docker.sock -v ${SCRIPT_ROOT}:/FrameworkBenchmarks ssgberk/toolset "${@}"
+exec docker run -i ${USE_TTY} -e SSGBERK_HOST_CPU -e SSGBERK_HOST_OS --rm --network ssgberk -v /var/run/docker.sock:/var/run/docker.sock -v ${SCRIPT_ROOT}:/FrameworkBenchmarks "${CATALOG_MOUNT[@]}" ssgberk/toolset "${ARGS[@]}"
