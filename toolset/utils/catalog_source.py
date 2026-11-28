@@ -149,6 +149,14 @@ def checkout_state(root):
     return head.stdout.strip(), dirty
 
 
+def _is_unborn(root):
+    """True for a directory holding only a `.git` with no commit (an interrupted materialize)."""
+    if os.listdir(root) != ['.git']:
+        return False
+    return _git(root, 'rev-parse', '--verify', '-q', 'HEAD').returncode != 0 and \
+        _git(root, 'rev-parse', '--git-dir').returncode == 0
+
+
 def verify(lock, catalog_id, root):
     """Violations that make `root` something other than the locked checkout."""
     entry = get_entry(lock, catalog_id)
@@ -175,7 +183,9 @@ def materialize(lock, catalog_id, dest, remote=None):
     dest = os.path.abspath(dest)
     if os.path.exists(dest) and not os.path.isdir(dest):
         raise CatalogError(f'{dest} exists and is not a directory')
-    if os.path.isdir(dest) and os.listdir(dest):
+    if os.path.isdir(dest) and _is_unborn(dest):
+        pass  # a `git init` left by a fetch that failed earlier: fetch again
+    elif os.path.isdir(dest) and os.listdir(dest):
         commit, dirty = checkout_state(dest)
         if commit is None:
             raise CatalogError(f'{dest} exists and is not a git checkout; move it or pass --dest')

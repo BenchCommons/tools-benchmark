@@ -157,6 +157,17 @@ def test_materialize_missing_source_fails(tmp_path):
         cs.materialize(_locked(SHA_B), "ssg", str(tmp_path / "ssg"), remote=str(tmp_path / "none"))
 
 
+def test_materialize_recovers_from_an_interrupted_fetch(tmp_path):
+    remote = tmp_path / "remote"
+    sha = _repo(remote)
+    dest = tmp_path / "ssg"
+    with pytest.raises(cs.CatalogError, match="cannot fetch"):
+        cs.materialize(_locked(sha), "ssg", str(dest), remote=str(tmp_path / "offline"))
+    assert os.listdir(dest) == [".git"]  # the failed attempt left an unborn repository
+    assert cs.materialize(_locked(sha), "ssg", str(dest), remote=str(remote)) == str(dest)
+    assert cs.checkout_state(str(dest)) == (sha, False)
+
+
 def test_materialize_never_touches_foreign_or_modified_directories(tmp_path):
     remote = tmp_path / "remote"
     sha = _repo(remote)
@@ -474,7 +485,51 @@ def test_catalog_lock_cli(tmp_path):
 def test_launcher_mounts_the_selected_catalog_and_passes_it_to_the_toolset():
     text = (ROOT / "ssgberk").read_text()
     assert "--catalog-dir)" in text and "--catalog)" in text
-    assert '-v "${CATALOG_DIR}:/catalog:ro"' in text
+    assert '-v "${CATALOG_DIR}:/catalog:${CATALOG_MODE}"' in text and "CATALOG_MODE=ro" in text
     assert "--catalog-dir /catalog" in text
     assert "tools/catalog_lock.py" in text and "materialize" in text
     assert subprocess.run(["bash", "-n", str(ROOT / "ssgberk")]).returncode == 0
+
+
+def _run_launcher(tmp_path, *args):
+    fake = tmp_path / "bin"
+    fake.mkdir(exist_ok=True)
+    docker = fake / "docker"
+    docker.write_text('#!/bin/bash\ncase "$1" in network|build) cat >/dev/null </dev/null; exit 0;;\n'
+                      'run) shift; for a in "$@"; do printf "%s\\n" "$a"; done;; esac\n')
+    docker.chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake}:{os.environ['PATH']}")
+    return subprocess.run(["/bin/bash", str(ROOT / "ssgberk"), *args], capture_output=True,
+                          text=True, env=env, cwd=tmp_path)
+
+
+def test_launcher_mounts_an_explicit_catalog_dir_read_only(tmp_path):
+    catalog = tmp_path / "my catalog"
+    catalog.mkdir()
+    run = _run_launcher(tmp_path, "--catalog-dir", str(catalog), "--test", "hugo")
+    assert run.returncode == 0, run.stderr
+    argv = run.stdout.splitlines()
+    assert f"{catalog}:/catalog:ro" in argv
+    assert argv[-4:] == ["--test", "hugo", "--catalog-dir", "/catalog"]
+    assert str(catalog) not in argv[-4:]
+
+
+def test_launcher_new_needs_a_writable_catalog_and_help_needs_none(tmp_path):
+    catalog = tmp_path / "c"
+    catalog.mkdir()
+    new = _run_launcher(tmp_path, "--catalog-dir", str(catalog), "--new")
+    assert f"{catalog}:/catalog:rw" in new.stdout.splitlines()
+    helped = _run_launcher(tmp_path, "--help")
+    assert helped.returncode == 0 and "/catalog" not in helped.stdout
+
+
+@pytest.mark.parametrize("args", [["--catalog-dir"], ["--catalog-dir", "--test", "hugo"],
+                                  ["--catalog-dir="], ["--catalog"]])
+def test_launcher_rejects_a_missing_catalog_value(tmp_path, args):
+    run = _run_launcher(tmp_path, *args)
+    assert run.returncode == 1 and "needs" in run.stderr and "run" not in run.stdout.split()
+
+
+def test_launcher_refuses_a_locked_catalog_that_is_not_runnable(tmp_path):
+    run = _run_launcher(tmp_path, "--catalog", "algorithms", "--test", "x")
+    assert run.returncode == 1 and "not runnable" in run.stderr

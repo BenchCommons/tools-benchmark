@@ -12,7 +12,7 @@
 
 1. **`lock` has three values, `dirty` is separate.** `unlocked` covers every run that is not the locked commit, including a dirty tree at another commit; `dirty` the boolean still says whether the tree had changes. A run is `locked` only if both the commit and the tree match.
 2. **Commit comes from git, never from the lock.** A directory inside another repository returns no commit instead of the parent's.
-3. **Read-only mount.** The toolset builds from the catalog and writes results under the tool checkout. If a catalog ever needs to write into its own tree, the mount becomes writable in a separate change.
+3. **Read-only mount.** The toolset builds from the catalog and writes results under the tool checkout. `--new` scaffolds a generator inside the catalog, so the launcher mounts read-write for that flag only. `--help` and `--clean` need no catalog and never fetch one. An interrupted first fetch leaves an empty `.git`, which `materialize` recognizes and fetches into again.
 4. **Index check runs catalog code by design.** The same trust as building its Dockerfiles; locked catalogs are pinned commits.
 5. **Merge rule is refuse, not warn.** Mixed commits would give rankings of two sources; the alternative (merge and mark) was not chosen.
 

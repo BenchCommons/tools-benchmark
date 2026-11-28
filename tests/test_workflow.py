@@ -75,12 +75,15 @@ def test_every_toolset_run_uses_the_locked_catalog_checkout():
             runs = [s for s in steps if "./ssgberk" in str(s.get("run", ""))]
             if not runs:
                 continue
-            uses = [s for s in steps if s.get("uses") == "./.github/actions/checkout-catalog"]
+            uses = [i for i, s in enumerate(steps) if s.get("uses") == "./.github/actions/checkout-catalog"]
             assert uses, f"{path.name}:{name} runs ./ssgberk without the locked catalog checkout"
+            first_run = min(i for i, s in enumerate(steps) if "./ssgberk" in str(s.get("run", "")))
+            assert uses[0] < first_run, f"{path.name}:{name} checks the catalog out after running"
+            assert steps[uses[0]]["with"]["id"] == "ssg"
             for s in runs:
                 for line in s["run"].splitlines():
                     if "./ssgberk" in line:
-                        assert "--catalog-dir .catalogs/ssg" in line, (path.name, name, line)
+                        assert "--catalog ssg --catalog-dir .catalogs/ssg" in line, (path.name, name, line)
 
 
 def test_checkout_action_pins_verifies_and_keeps_no_credentials():

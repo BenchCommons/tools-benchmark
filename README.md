@@ -36,7 +36,7 @@ To get started developing you'll need to install [docker](https://docs.docker.co
 
 The run script is pretty wordy, but each and every flag is required. If you are using windows, either adapt the docker command at the end of the `./ssgberk` shell script (replacing `${SCRIPT_ROOT}` with `/c/path/to/tools-benchmark`), or use vagrant.
 
-The command looks like this: `docker run -i [-t] --rm --network ssgberk -v /var/run/docker.sock:/var/run/docker.sock -v [FWROOT]:/FrameworkBenchmarks ssgberk/toolset [ARGS]`
+The command looks like this: `docker run -i [-t] --rm --network ssgberk -v /var/run/docker.sock:/var/run/docker.sock -v [FWROOT]:/FrameworkBenchmarks -v [CATALOG]:/catalog:ro ssgberk/toolset --catalog-dir /catalog [ARGS]`
 
 - `-i` tells docker to run this in 'interactive' mode; `-t` (simulate a TTY, so that `ctrl+c` is propagated) is added by the launcher only when stdout is a terminal.
 - `--rm` tells docker to remove the container as soon as the toolset finishes running, meaning there aren't hundreds of stopped containers lying around.
@@ -305,7 +305,7 @@ Para começar a desenvolver, você precisa instalar o [Docker](https://docs.dock
 
 O script de execução é bastante verboso, mas cada flag é obrigatória. Se você usa Windows, adapte o comando docker no final do script `./ssgberk` (substituindo `${SCRIPT_ROOT}` por `/c/path/to/tools-benchmark`) ou use Vagrant.
 
-O comando tem esta forma: `docker run -i [-t] --rm --network ssgberk -v /var/run/docker.sock:/var/run/docker.sock -v [FWROOT]:/FrameworkBenchmarks ssgberk/toolset [ARGS]`
+O comando tem esta forma: `docker run -i [-t] --rm --network ssgberk -v /var/run/docker.sock:/var/run/docker.sock -v [FWROOT]:/FrameworkBenchmarks -v [CATALOG]:/catalog:ro ssgberk/toolset --catalog-dir /catalog [ARGS]`
 
 - `-i` diz ao Docker para executar em modo 'interativo'; `-t` (simula um TTY, para que o `ctrl+c` seja propagado) só é adicionado pelo launcher quando a saída padrão é um terminal.
 - `--rm` diz ao Docker para remover o container assim que o toolset terminar de executar, evitando centenas de containers parados acumulados.

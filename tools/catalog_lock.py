@@ -3,6 +3,7 @@
 
     python3 tools/catalog_lock.py validate [--lock FILE]
     python3 tools/catalog_lock.py list
+    python3 tools/catalog_lock.py default
     python3 tools/catalog_lock.py get <id> <repository|commit|contract|runnable>
     python3 tools/catalog_lock.py materialize <id> [--dest DIR] [--remote URL] [--any]
     python3 tools/catalog_lock.py verify <id> <dir>
@@ -33,6 +34,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='command', required=True)
     sub.add_parser('validate')
     sub.add_parser('list')
+    sub.add_parser('default')
     p = sub.add_parser('get')
     p.add_argument('id')
     p.add_argument('field', choices=('repository', 'commit', 'contract', 'runnable'))
@@ -54,6 +56,8 @@ def main(argv=None):
             for e in lock['catalogs']:
                 state = 'runnable' if e['runnable'] else 'not runnable: ' + e['reason']
                 print(f"{e['id']}\t{e['commit']}\t{e['contract']}\t{state}")
+        elif args.command == 'default':
+            print(lock['default'])
         elif args.command == 'get':
             value = cs.get_entry(lock, args.id)[args.field]
             print(str(value).lower() if isinstance(value, bool) else value)
