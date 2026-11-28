@@ -22,9 +22,9 @@ To get started developing you'll need to install [docker](https://docs.docker.co
 
 1. Clone SSGBERK.
 
-        $ git clone --recurse-submodules https://github.com/BenchCommons/tools-benchmark.git
+        $ git clone https://github.com/BenchCommons/tools-benchmark.git
 
-2. Run a test.
+2. Run a test. The first run fetches the catalog pinned in `catalogs.lock.json` into `.catalogs/ssg` (needs `git` and `python3` on the host).
 
         $ ./ssgberk --test hugo -nf 10
 
@@ -58,7 +58,7 @@ required.
 
 1. Clone SSGBERK.
 
-        $ git clone --recurse-submodules https://github.com/BenchCommons/tools-benchmark.git
+        $ git clone https://github.com/BenchCommons/tools-benchmark.git
 
 2. Change directories
 
@@ -218,7 +218,7 @@ Per generator and cell (in `results.json`, `schemaVersion` 2, and the summaries)
 
 `suite` accepts `smoke`, `standard`, `stress`, `P`, `M`, `G` or `GG` and runs one job per generator and cell (`./ssgberk --suite <name> --cell <index>`), so each job uses the suite's runs, cooldown and timeout from `suites.json` and records the `suite` object. The job timeout is the suite's timeout plus 30 minutes, or the 6 h hosted maximum for suites with 3 or more runs, where a noise re-run can follow the first attempt. A generator whose first attempt plus re-run exceeds 6 h (possible in `G` and `stress`) is cancelled by GitHub and is missing from the round. Leave `suite` empty to use `number_of_files`, `content_size`, `min_runs` and `tests` (space-separated generator names; empty runs all); such ad-hoc jobs use the default 2 h build timeout, no cooldown and a 6 h job limit. Hosted runners cannot guarantee CPU pinning; use native Linux for published numbers.
 
-- The `frameworks` submodule must include ssg-frameworks spec 005 (`-cs` 5 and 50, `SSGBERK_INPUT`/`SSGBERK_OUTPUT`); with an older pin, `P`, `M`, `G` and `GG` fail with `unknown content_size` and input/output metrics stay empty.
+- The locked `ssg` catalog (`catalogs.lock.json`) must include catalog-ssg spec 005 (`-cs` 5 and 50, `SSGBERK_INPUT`/`SSGBERK_OUTPUT`); with an older pin, `P`, `M`, `G` and `GG` fail with `unknown content_size` and input/output metrics stay empty.
 - `GG` writes about 5 GB of Markdown plus the generated output inside the container; the ~14 GB disk of a hosted `ubuntu-24.04` runner may run out.
 - Each container gets `--cpus 4` by default; a runner with fewer CPUs (e.g. a 2-vCPU private runner) fails every job with the `--cpus` usage error.
 
@@ -247,7 +247,20 @@ BT is being generalized from SSGs to other catalogs ([#29](https://github.com/Be
 - Result markers: the toolset parser accepts `BENCH_*` and the old `SSGBERK_*` names, and records `markerPrefix` and the engine per result.
 - The `algorithm` test type (`toolset/benchmark/test_types/algorithm_type.py`) and `python3 tools/run_algorithm.py <catalog-dir> <implementation-id> --n <n>`, which runs one cell of one implementation in Docker: untimed checksum verification first, timing only after it passes. A fixture catalog with an n-body implementation is in `tests/fixtures/catalogs/algorithms`; CI runs it (`catalog-algorithms-e2e`).
 
-Not there yet: `./ssgberk --catalog`, `catalogs/` submodules, per-catalog suites, `catalog` in `results.json`, the `http` test type, and the perfratio engine (#30). `./ssgberk` still measures only the `datarate` test type on `frameworks/`. `catalog-algorithms` does not use this contract yet (it needs its own layout and runner specs), and the algorithms that read names wait on [tools-dataset#1](https://github.com/BenchCommons/tools-dataset/issues/1).
+### Catalog source (spec 012)
+
+The catalog is no longer a Git submodule. `catalogs.lock.json` maps each catalog id to its repository and a full commit SHA (never a branch or tag); `python3 tools/catalog_lock.py validate` checks it. Only `ssg` is runnable today: `algorithms` and `web-frameworks` are locked for reference but have no `catalog.json` and no runnable test type in `./ssgberk`, so they are refused (`python3 tools/catalog_lock.py list` shows why).
+
+- `./ssgberk --test hugo ...` fetches the locked `ssg` commit into `.catalogs/ssg` and runs it. The same commit the old `frameworks/` submodule pointed at stays pinned.
+- `./ssgberk --catalog-dir PATH ...` runs any local checkout. The launcher mounts `PATH` read-only at `/catalog` inside the toolset container and passes `--catalog-dir /catalog`. `--catalog ID` selects a locked id and checks the manifest name. A stale catalog index (`index.check` of the catalog manifest, `python3 tools/build_index.py --check` for `ssg`) stops the run; `--no-index-check` skips it. `index.check` is catalog code, see the warning above.
+- `results.json` records `catalog: {name, commit, contractVersion, lock, lockedCommit, dirty}`. `commit` is what `git rev-parse HEAD` reports in the checkout that ran, not the lock's value. `lock` is `locked` (HEAD is the locked commit and the tree is clean), `dirty` (locked commit with local changes) or `unlocked` (another commit, an id that is not locked, or a directory that is not a git checkout).
+- `python3 -m toolset.utils.merge_results` refuses inputs of the same catalog whose `commit` differs, and inputs of different catalogs.
+- CI checks the pin out separately (`.github/actions/checkout-catalog`, no persisted credentials) and fails unless `HEAD` equals the lock.
+- Benchmark input datasets are pinned separately; their contract is in [tools-dataset#1](https://github.com/BenchCommons/tools-dataset/issues/1).
+
+An old `frameworks/` folder from a submodule checkout is no longer read by default; pass `--catalog-dir frameworks` to use it.
+
+Not there yet: per-catalog suites, the `http` test type, a `catalog.json` in `catalog-ssg` (BT keeps a built-in `ssg` manifest meanwhile), and the perfratio engine (#30). `./ssgberk` still measures only the `datarate` test type. `catalog-algorithms` does not use this contract yet (it needs its own layout and runner specs), and the algorithms that read names wait on [tools-dataset#1](https://github.com/BenchCommons/tools-dataset/issues/1).
 
 ## Resources
 
@@ -282,9 +295,9 @@ Para começar a desenvolver, você precisa instalar o [Docker](https://docs.dock
 
 1. Clone o SSGBERK.
 
-        $ git clone --recurse-submodules https://github.com/BenchCommons/tools-benchmark.git
+        $ git clone https://github.com/BenchCommons/tools-benchmark.git
 
-2. Execute um teste.
+2. Execute um teste. A primeira execução busca o catálogo fixado em `catalogs.lock.json` em `.catalogs/ssg` (precisa de `git` e `python3` no host).
 
         $ ./ssgberk --test hugo -nf 10
 
@@ -313,7 +326,7 @@ o [Virtualbox](https://www.virtualbox.org/) e o [Vagrant](https://www.vagrantup.
 
 1. Clone o SSGBERK.
 
-        $ git clone --recurse-submodules https://github.com/BenchCommons/tools-benchmark.git
+        $ git clone https://github.com/BenchCommons/tools-benchmark.git
 
 2. Entre no diretório
 
@@ -373,7 +386,7 @@ O resumo tem uma linha por gerador, com média, desvio padrão, mediana, mínimo
 
 ## Contrato de catálogo (em andamento)
 
-O BT está sendo generalizado para além de SSGs ([#29](https://github.com/BenchCommons/tools-benchmark/issues/29)). O contrato é a [spec 010](docs/specs/010-catalog-contract/spec.md). Hoje existem os schemas em `schema/`, o verificador `python3 tools/check_catalog.py <catalog-dir>`, o parser que aceita marcadores `BENCH_*` e `SSGBERK_*`, o tipo de teste `algorithm` e `tools/run_algorithm.py`, que roda uma célula de uma implementação em Docker (correção sem medição primeiro, medição só depois). Ainda não existem `./ssgberk --catalog`, suites por catálogo, o tipo `http` nem o perfratio (#30). O `./ssgberk` continua medindo só `datarate` em `frameworks/`.
+O BT está sendo generalizado para além de SSGs ([#29](https://github.com/BenchCommons/tools-benchmark/issues/29)). O contrato é a [spec 010](docs/specs/010-catalog-contract/spec.md). Hoje existem os schemas em `schema/`, o verificador `python3 tools/check_catalog.py <catalog-dir>`, o parser que aceita marcadores `BENCH_*` e `SSGBERK_*`, o tipo de teste `algorithm` e `tools/run_algorithm.py`, que roda uma célula de uma implementação em Docker (correção sem medição primeiro, medição só depois). Ainda não existem suites por catálogo, o tipo `http` nem o perfratio (#30). O `./ssgberk` continua medindo só `datarate`; o catálogo `ssg` vem do commit fixado em `catalogs.lock.json` (spec 012), não mais de um submódulo `frameworks/`.
 
 ## Recursos
 
