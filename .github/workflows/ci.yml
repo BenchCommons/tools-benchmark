@@ -35,6 +35,9 @@ jobs:
       - run: |
           R=$(ls -td results/*/ | head -1)
           jq -e '.rawData.datarate.hugo[0].mean > 0' "$R/results.json"
+          jq -e --arg c "$(python3 tools/catalog_lock.py get ssg commit)" \
+            '.catalog.name == "ssg" and .catalog.commit == $c and .catalog.lock == "locked" and .catalog.dirty == false' \
+            "$R/results.json"
 
   catalog-algorithms-e2e:
     needs: toolset
