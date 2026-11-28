@@ -1,0 +1,679 @@
+{
+ "comment": "Spec 011 R-9: stage A cases. `responses` are returned in order (the second serves the Date-cache check). `expected` is the worst finding level: pass, warn or fail.",
+ "cases": [
+  {
+   "name": "json ok",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "pass"
+  },
+  {
+   "name": "json charset",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "pass"
+  },
+  {
+   "name": "json case-insensitive",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"Message\":\"HELLO, world!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "pass"
+  },
+  {
+   "name": "json extra key warns",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "35"
+     },
+     "body": "{\"message\":\"Hello, World!\",\"a\":\"b\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "warn",
+   "contains": "Extra JSON keys"
+  },
+  {
+   "name": "json wrong message",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "18"
+     },
+     "body": "{\"message\":\"nope\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "Expected message"
+  },
+  {
+   "name": "json not an object",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "17"
+     },
+     "body": "[\"Hello, World!\"]"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "not a JSON object"
+  },
+  {
+   "name": "json non-string value",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "13"
+     },
+     "body": "{\"message\":1}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "not a JSON object"
+  },
+  {
+   "name": "json missing key",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "23"
+     },
+     "body": "{\"msg\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "Missing required key"
+  },
+  {
+   "name": "json invalid body",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "1"
+     },
+     "body": "{"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "Invalid JSON"
+  },
+  {
+   "name": "json empty body",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "0"
+     },
+     "body": ""
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "Empty response body"
+  },
+  {
+   "name": "json status 500",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 500,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "HTTP status 500"
+  },
+  {
+   "name": "json html content type",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "text/html",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "Content-Type"
+  },
+  {
+   "name": "json missing Server",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "header missing: Server"
+  },
+  {
+   "name": "json missing Date",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "header missing: Date"
+  },
+  {
+   "name": "json missing Content-Type",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "header missing: Content-Type"
+  },
+  {
+   "name": "json missing size header",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "size header"
+  },
+  {
+   "name": "json transfer-encoding is a size header",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "transfer-encoding": "chunked"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "pass"
+  },
+  {
+   "name": "json date not IMF warns",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "28/11/2026",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "29/11/2026"
+     }
+    }
+   ],
+   "expected": "warn",
+   "contains": "IMF-fixdate"
+  },
+  {
+   "name": "json date cached",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "Date header is cached"
+  },
+  {
+   "name": "json route too short",
+   "endpoint": "json",
+   "route": "/j",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "27"
+     },
+     "body": "{\"message\":\"Hello, World!\"}"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "at least 5"
+  },
+  {
+   "name": "json transport error",
+   "endpoint": "json",
+   "route": "/json",
+   "responses": [
+    {
+     "status": null,
+     "error": "ConnectionRefusedError: refused"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "No response"
+  },
+  {
+   "name": "plaintext ok",
+   "endpoint": "plaintext",
+   "route": "/plaintext",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "text/plain",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "13"
+     },
+     "body": "Hello, World!"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "pass"
+  },
+  {
+   "name": "plaintext charset",
+   "endpoint": "plaintext",
+   "route": "/plaintext",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "text/plain; charset=UTF-8",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "13"
+     },
+     "body": "hello, world!"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "pass"
+  },
+  {
+   "name": "plaintext extra bytes warn",
+   "endpoint": "plaintext",
+   "route": "/plaintext",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "text/plain",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "14"
+     },
+     "body": "Hello, World!\n"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "warn",
+   "contains": "more than"
+  },
+  {
+   "name": "plaintext wrong body",
+   "endpoint": "plaintext",
+   "route": "/plaintext",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "text/plain",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "2"
+     },
+     "body": "Hi"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "does not contain"
+  },
+  {
+   "name": "plaintext json content type",
+   "endpoint": "plaintext",
+   "route": "/plaintext",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "application/json",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "13"
+     },
+     "body": "Hello, World!"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "Content-Type"
+  },
+  {
+   "name": "plaintext route too short",
+   "endpoint": "plaintext",
+   "route": "/plain",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "text/plain",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "13"
+     },
+     "body": "Hello, World!"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "at least 10"
+  },
+  {
+   "name": "plaintext date cached",
+   "endpoint": "plaintext",
+   "route": "/plaintext",
+   "responses": [
+    {
+     "status": 200,
+     "headers": {
+      "content-type": "text/plain",
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT",
+      "server": "x",
+      "content-length": "13"
+     },
+     "body": "Hello, World!"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:00 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "cached"
+  },
+  {
+   "name": "plaintext transport error",
+   "endpoint": "plaintext",
+   "route": "/plaintext",
+   "responses": [
+    {
+     "status": null,
+     "error": "timeout"
+    },
+    {
+     "headers": {
+      "date": "Sat, 28 Nov 2026 12:00:05 GMT"
+     }
+    }
+   ],
+   "expected": "fail",
+   "contains": "No response"
+  }
+ ]
+}
