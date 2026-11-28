@@ -1,0 +1,54 @@
+# 012 Catalog Source Lock
+
+- **Date:** 2026-11-28
+- **Status:** implemented for `ssg` (draft PR for #60). Not done: see `plan.md`, Status and blockers.
+- **Repo:** `BenchCommons/tools-benchmark` (BT).
+- **Issue:** [#60](https://github.com/BenchCommons/tools-benchmark/issues/60). Parent: #29. Decision: [ADR 0001](../../adr/0001-pinned-catalog-sources.md).
+- **Related:** [spec 010](../010-catalog-contract/spec.md) R-17, R-19 (selection and provenance, implemented here), #52 (catalog names, problem and method metadata), tools-dataset#1 (benchmark inputs), spec 011 (http test type, open PR #59, no overlap).
+
+## Context
+
+See the ADR. What the code did before this spec, checked on `master` `a5b4f3e`:
+
+| Area | State |
+|---|---|
+| Source | `frameworks/` Git submodule at `catalog-ssg` `0012b37` |
+| Selection | none. `BenchmarkConfig.lang_root` was `FWROOT/frameworks`; `./ssgberk` mounted only the tool checkout |
+| Provenance | `results.json` had `git` (the tool's commit) and no catalog identity |
+| CI | `submodules: true` in four jobs |
+| `catalog.json` | none of the three catalog repos has one at its default branch |
+
+## Requirements
+
+- **R-1 Lock file.** `catalogs.lock.json` at the repository root has `schemaVersion: 1`, `default` (a runnable id) and `catalogs`, a list of entries `{id, repository, commit, contract, testTypes, runnable, reason?, note?}`. The format is `schema/catalogs.lock.schema.json`.
+- **R-2 Validation.** `python3 tools/catalog_lock.py validate` (CI `toolset` job) and every load of the lock enforce: unique ids from the known set (`ssg`, `algorithms`, `web-frameworks`); `repository` is `https://github.com/BenchCommons/<name>`; `commit` is 40 lowercase hex characters; `contract` is `built-in`, `manifest` or `none`; unknown keys are refused.
+- **R-3 Runnable.** An entry is `runnable: true` only if `testTypes` is non-empty, every type is one `./ssgberk` runs (today `datarate`) and `contract` is not `none`; `built-in` exists only for ids BT has a manifest for (`ssg`). A non-runnable entry has a `reason`. `default` must be runnable. Locked today: `ssg` (runnable, built-in manifest), `algorithms` and `web-frameworks` (not runnable, reasons recorded).
+- **R-4 Selection.** `./ssgberk --catalog-dir PATH` runs that checkout: the launcher mounts it read-only at `/catalog` and passes `--catalog-dir /catalog`; `BenchmarkConfig.lang_root` is that directory. Without `--catalog-dir`, the launcher runs `tools/catalog_lock.py materialize <id>` (id from `--catalog`, default `ssg`), which fetches the locked commit into `.catalogs/<id>`. `materialize` reuses a clean checkout already at the commit, and never deletes or overwrites a directory that is not one. A folder `frameworks/` from the submodule era is not read unless named with `--catalog-dir`.
+- **R-5 CI pin.** Workflows check the catalog out with `.github/actions/checkout-catalog`: `actions/checkout` of the locked repository at the locked SHA into `.catalogs/<id>`, `persist-credentials: false`, then `tools/catalog_lock.py verify`, which fails unless `HEAD` equals the lock and the tree is clean. The `./ssgberk` steps pass `--catalog-dir .catalogs/<id>`. No workflow uses submodules.
+- **R-6 Refusals and index.** Before building anything the toolset (`--parse`, `--clean` and `--new` excepted) refuses: a `--catalog` id that is not locked or not runnable; a directory that does not exist; a `catalog.json` that does not validate or whose `contractVersion` is outside the supported range; a catalog whose `name` differs from `--catalog`; a catalog with a test type the toolset cannot run; a stale index. The index check runs the manifest's `index.check` in the catalog root (`python3 tools/build_index.py --check` for the built-in `ssg`) and also fails when the index file is missing. `--no-index-check` skips it. The command is catalog code (spec 010 R-20).
+- **R-7 Built-in manifest.** While `catalog-ssg` has no `catalog.json`, BT uses its built-in `ssg` manifest (spec 010 plan). A `catalog.json` in the checkout wins.
+- **R-8 Provenance.** `results.json` (still `schemaVersion: 2`) gains `catalog: {name, commit, contractVersion, lock, lockedCommit, dirty}`:
+  - `name` and `contractVersion` come from the manifest in use; `commit` is `git rev-parse HEAD` in the directory that ran, and `null` when that directory is not itself the top level of a git checkout (a folder inside another repository does not inherit the parent's commit). The lock's value is never written as `commit`.
+  - `lockedCommit` is the lock's commit for `name`, or `null` when `name` is not locked or the lock cannot be read.
+  - `lock` is `locked` (HEAD equals `lockedCommit`, clean tree), `dirty` (HEAD equals `lockedCommit`, uncommitted changes) or `unlocked` (every other case: another commit, an id that is not locked, no git checkout, an unreadable lock). `dirty` is the tree state, or `null` when unknown.
+  - `--parse` keeps the stored `catalog`; a run stored before this spec gets `null`, not the current checkout.
+- **R-9 Merging.** `merge_results` refuses, without writing anything, inputs that name different catalogs or the same catalog at different `commit`s. Inputs without `catalog` are legacy and ignored. The merged `lock` is the weakest of the inputs (`unlocked` over `dirty` over `locked`).
+- **R-10 Datasets.** Dataset pins are not part of the lock and are not duplicated here; their contract is tools-dataset#1.
+- **R-11 Migration.** The `frameworks` gitlink and `.gitmodules` are removed by the same PR. The `ssg` pin is the commit the gitlink had (`0012b37935310768134516f45f3c21c160f8a767`).
+
+## Acceptance criteria
+
+1. The committed lock validates, and each invalid shape in R-2 and R-3 is refused with a message naming it. *Measured by:* `tests/test_catalog_source.py`.
+2. `materialize` yields exactly the locked commit from a local remote, reuses a clean checkout, and refuses a foreign, dirty or wrong-commit directory without changing it. *Measured by:* the same file.
+3. A catalog with an unsupported test type, an unsupported `contractVersion`, a wrong name or a stale index is refused before the toolset builds anything. *Measured by:* the same file (`run-tests.main` with the algorithms fixture).
+4. `results.json` carries `catalog` with the actual commit, `locked`, `dirty` and `unlocked` are produced as defined, and `--parse` does not claim the current checkout. *Measured by:* the same file.
+5. `merge_results` refuses conflicting commits and different catalogs and writes nothing. *Measured by:* the same file.
+6. No workflow mentions submodules, every `./ssgberk` step uses the locked checkout action and `--catalog-dir`, and `.gitmodules` is gone. *Measured by:* `tests/test_workflow.py`.
+7. CI `smoke` and `quality` jobs run `./ssgberk` on the separately checked-out pinned commit. *Measured by:* the remote checks of the PR.
+
+## Out of scope
+
+- A `catalog.json` in `catalog-ssg`, and removing the built-in manifest (spec 010, Migration steps 3 and 5).
+- Running `algorithms` or `web-frameworks` through `./ssgberk`, per-catalog suites, `--catalog` for names that are not locked (#52).
+- Dataset pins (tools-dataset#1) and the perfratio result shape (#30).
+- Any claim that results equal those of the submodule era; that needs a comparison run on the same commit and is not made here.
