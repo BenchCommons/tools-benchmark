@@ -43,7 +43,7 @@ def test_suite_rounds_run_one_suite_cell():
 
 
 def test_adhoc_matrix_keeps_full_job_timeout():
-    step = _load()["jobs"]["list"]["steps"][1]
+    step = next(s for s in _load()["jobs"]["list"]["steps"] if s.get("id") == "list")
     assert "timeout_minutes: 360" in step["run"]
 
 
@@ -52,3 +52,45 @@ def test_result_dir_finds_nested_suite_cell():
     step = next(s for s in d["jobs"]["run"]["steps"]
                 if s.get("name") == "Record runner environment")
     assert "results/*/*/nf*-cs*/" in step["run"]
+
+
+WORKFLOWS = WF.parent
+ACTION = WF.parent.parent / "actions" / "checkout-catalog" / "action.yml"
+
+
+def test_no_workflow_depends_on_git_submodules():
+    root = WF.parent.parent.parent
+    for path in WORKFLOWS.glob("*.yml"):
+        text = path.read_text()
+        assert "submodules" not in text, path.name
+        assert "recurse-submodules" not in text, path.name
+    assert not (root / ".gitmodules").exists()
+
+
+def test_every_toolset_run_uses_the_locked_catalog_checkout():
+    for path in WORKFLOWS.glob("*.yml"):
+        doc = yaml.safe_load(path.read_text())
+        for name, job in doc["jobs"].items():
+            steps = job.get("steps", [])
+            runs = [s for s in steps if "./ssgberk" in str(s.get("run", ""))]
+            if not runs:
+                continue
+            uses = [s for s in steps if s.get("uses") == "./.github/actions/checkout-catalog"]
+            assert uses, f"{path.name}:{name} runs ./ssgberk without the locked catalog checkout"
+            for s in runs:
+                for line in s["run"].splitlines():
+                    if "./ssgberk" in line:
+                        assert "--catalog-dir .catalogs/ssg" in line, (path.name, name, line)
+
+
+def test_checkout_action_pins_verifies_and_keeps_no_credentials():
+    doc = yaml.safe_load(ACTION.read_text())
+    steps = doc["runs"]["steps"]
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["ref"] == "${{ steps.lock.outputs.commit }}"
+    assert checkout["with"]["path"] == ".catalogs/${{ inputs.id }}"
+    verify = steps[-1]["run"]
+    assert "catalog_lock.py verify" in verify and "rev-parse HEAD" in verify
+    # the id reaches the shell only through env:
+    assert all("${{ inputs.id }}" not in str(s.get("run", "")) for s in steps)

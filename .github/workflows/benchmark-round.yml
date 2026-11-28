@@ -40,8 +40,9 @@ jobs:
       matrix: ${{ steps.list.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-catalog
         with:
-          submodules: true
+          id: ssg
       - id: list
         env:
           TESTS: ${{ inputs.tests }}
@@ -62,7 +63,7 @@ jobs:
             read -ra requested <<< "$TESTS"
             list=$(printf '%s\n' "${requested[@]}")
           else
-            list=$(jq -r '.framework' frameworks/*/*/benchmark_config.json)
+            list=$(jq -r '.framework' .catalogs/ssg/*/*/benchmark_config.json)
           fi
           if printf '%s\n' "$list" | grep -vqE '^[A-Za-z0-9_.-]+$'; then
             echo "invalid test name" >&2
@@ -96,8 +97,9 @@ jobs:
         include: ${{ fromJSON(needs.list.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/checkout-catalog
         with:
-          submodules: true
+          id: ssg
       - name: Run benchmark
         env:
           TEST: ${{ matrix.test }}
@@ -111,9 +113,9 @@ jobs:
           Q=""
           if [ "$QUALITY" = "true" ]; then Q="--quality"; fi
           if [ -n "$SUITE" ]; then
-            ./ssgberk --test "$TEST" --suite "$SUITE" --cell "$CELL" $Q
+            ./ssgberk --catalog ssg --catalog-dir .catalogs/ssg --test "$TEST" --suite "$SUITE" --cell "$CELL" $Q
           else
-            ./ssgberk --test "$TEST" -nf "$NF" -cs "$CS" -mr "$MR" $Q
+            ./ssgberk --catalog ssg --catalog-dir .catalogs/ssg --test "$TEST" -nf "$NF" -cs "$CS" -mr "$MR" $Q
           fi
       - name: Record runner environment
         if: always()

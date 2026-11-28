@@ -1,0 +1,37 @@
+name: Checkout the locked catalog
+description: >
+  Checks out the catalog pinned in catalogs.lock.json into .catalogs/<id> as a
+  separate checkout (credentials not persisted) and fails unless its HEAD is the
+  locked commit and the tree is clean (spec 012 R-5). Run after checking out the
+  tool repository.
+inputs:
+  id:
+    description: Catalog id from catalogs.lock.json
+    required: true
+    default: ssg
+runs:
+  using: composite
+  steps:
+    - id: lock
+      shell: bash
+      env:
+        CATALOG_ID: ${{ inputs.id }}
+      run: |
+        set -euo pipefail
+        repo=$(python3 tools/catalog_lock.py get "$CATALOG_ID" repository)
+        echo "repository=${repo#https://github.com/}" >> "$GITHUB_OUTPUT"
+        echo "commit=$(python3 tools/catalog_lock.py get "$CATALOG_ID" commit)" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@v4
+      with:
+        repository: ${{ steps.lock.outputs.repository }}
+        ref: ${{ steps.lock.outputs.commit }}
+        path: .catalogs/${{ inputs.id }}
+        persist-credentials: false
+    - name: Verify the checkout is the locked commit
+      shell: bash
+      env:
+        CATALOG_ID: ${{ inputs.id }}
+      run: |
+        set -euo pipefail
+        echo "HEAD: $(git -C ".catalogs/$CATALOG_ID" rev-parse HEAD)"
+        python3 tools/catalog_lock.py verify "$CATALOG_ID" ".catalogs/$CATALOG_ID"
