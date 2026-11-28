@@ -17,7 +17,7 @@
 | Registry | `toolset/utils/test_type_registry.py` | data only: execution model, parameters, config keys (R-1) |
 | Endpoint table and rules | `toolset/benchmark/test_types/http_type.py` | endpoint table (R-4), `verify_endpoint` (R-5), marker text (R-6). Pure: takes a `fetch` function, no Docker |
 | HTTP client | `http_type.py` (`fetch`) | `urllib`, never raises |
-| Process helpers | `tools/docker_util.py` | `kill_container`, `free_port`, `wait_for_port` (R-7) |
+| Process helpers | `tools/docker_util.py` | `kill_container`, `free_port` (R-7) |
 | Driver | `tools/run_http.py` | lifecycle (R-3), `raw.txt`, `result.json` |
 | Checker | `tools/check_catalog.py` | runner rule from the registry (R-2) |
 | Schema | `schema/benchmark_config.schema.json` | `http` needs `port` and one URL key (R-8) |
@@ -63,4 +63,10 @@ The registry sits in `toolset/utils/` next to `jsonschema_lite.py` because impor
 
 ## Status and blockers
 
-Updated at the end of each task; see `tasks.md`.
+Delivered: registry and checker rule, `http_type` (endpoint table, stage A rules, shared vectors), schema rule, `tools/run_http.py`, fixture catalog `tests/fixtures/catalogs/web-frameworks`, Docker E2E and CI job `catalog-http-e2e`.
+
+Found while testing against Docker Desktop: a TCP connect to the published port succeeds before the server in the container listens, so readiness is an HTTP answer, not a port check (spec R-3).
+
+Not done, by design (spec Out of scope): load generation and timing, the `http` result JSON, stage B and C verification, `catalog.json` and metadata for CW, wiring into `Benchmarker`, suites and `results.json`.
+
+Audit of `catalog-web-frameworks` at `f1ee2e3` (not a claim of BT support): it has `tools/verify` (stage A json and plaintext, 60 tests passing) and `tools/catalog.py`; it has no `catalog.json`, no `test_type` in its configs and no metadata file other than `benchmark_config.json`. Its spec 001 task list is not updated (CW#14).

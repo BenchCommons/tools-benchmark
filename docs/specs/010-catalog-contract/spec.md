@@ -132,7 +132,7 @@ TechEmpower solved the same problem for web frameworks: a per-implementation `be
 
 - The perfratio switch, its JSON parsing and `results.json` `schemaVersion: 3` (BT #30, perfratio#240).
 - Renames: the `ssgberk` wrapper and image names, `SSGBERK_HOST_*` launcher variables, docs (issue #29, rename checkbox; separate spec).
-- The `http` load generator and verifier implementation (forking TFBVerifier, ADR 0004): this spec fixes only the `http` test type's interface. Its BT implementation is a separate spec after CW 001.
+- The `http` load generator and verifier implementation (forking TFBVerifier, ADR 0004): this spec fixes only the `http` test type's interface. Its BT implementation is [spec 011](../011-http-test-type/spec.md) (verification only; the load generator waits for BT #30).
 - CA's algorithm set, reference inputs and expected checksums (CA 010) and the dataset input contract (dataset-tool#1).
 - Changes inside any catalog; each catalog adopts the contract in its own spec.
 - Running several catalogs in one invocation, and cross-catalog rankings.

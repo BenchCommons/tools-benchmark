@@ -47,6 +47,19 @@ jobs:
       - name: Correct implementation is timed, wrong output fails without a number
         run: BENCH_E2E_DOCKER=1 pytest -q tests/test_algorithm_type.py
 
+  catalog-http-e2e:
+    needs: toolset
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: Correct server is verified, wrong body fails, no container is left
+        run: BENCH_E2E_DOCKER=1 pytest -q tests/test_run_http.py
+
   quality-image:
     needs: toolset
     strategy:
