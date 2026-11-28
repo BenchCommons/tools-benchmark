@@ -32,7 +32,7 @@ Make the model a property of the test type, not of the code paths, so `http` rul
 
 ## Requirements
 
-- **R-1 Registry.** `toolset/benchmark/test_types/registry.py` lists every test type with: `name`, `execution` (`runner` or `server`), `parameters`, `config_keys`. It lists `datarate`, `algorithm` and `http` and nothing else. It has no import of any test type module, so a type can be changed without touching the registry.
+- **R-1 Registry.** `toolset/utils/test_type_registry.py` lists every test type with: `name`, `execution` (`runner` or `server`), `parameters`, `config_keys`. It lists `datarate`, `algorithm` and `http` and nothing else. It has no import of any test type module, so a type can be changed without touching the registry.
 - **R-2 Checker uses the registry.** `tools/check_catalog.py` requires `runner` when at least one of the manifest's `testTypes` has `execution: runner`. Every diagnostic for existing catalogs stays as it is today (ssg, algorithms, http-only without runner).
 - **R-3 Server lifecycle.** For `http`, in this order: build the image (timeout); start a named container with `port` published on a free host port; wait until the port accepts a connection (timeout); verify the endpoint (untimed); stop and remove the container, also on failure and timeout. The runner model is unchanged.
 - **R-4 Endpoint table.** One cell is `(endpoint)`; `concurrency` and `durationSeconds` (spec 010 R-12) are declared and unused until the engine exists.

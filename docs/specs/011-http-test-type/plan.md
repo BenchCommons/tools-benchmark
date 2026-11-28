@@ -14,9 +14,9 @@
 
 | Piece | File | Responsibility |
 |---|---|---|
-| Registry | `toolset/benchmark/test_types/registry.py` | data only: execution model, parameters, config keys (R-1) |
+| Registry | `toolset/utils/test_type_registry.py` | data only: execution model, parameters, config keys (R-1) |
 | Endpoint table and rules | `toolset/benchmark/test_types/http_type.py` | endpoint table (R-4), `verify_endpoint` (R-5), marker text (R-6). Pure: takes a `fetch` function, no Docker |
-| HTTP client | `toolset/benchmark/test_types/http_type.py` (`fetch`) | `urllib`, never raises |
+| HTTP client | `http_type.py` (`fetch`) | `urllib`, never raises |
 | Process helpers | `tools/docker_util.py` | `kill_container`, `free_port`, `wait_for_port` (R-7) |
 | Driver | `tools/run_http.py` | lifecycle (R-3), `raw.txt`, `result.json` |
 | Checker | `tools/check_catalog.py` | runner rule from the registry (R-2) |
@@ -24,7 +24,7 @@
 | Vectors | `tests/fixtures/http_vectors.json` | R-9 |
 | Fixture catalog | `tests/fixtures/catalogs/web-frameworks/` | one Python stdlib server, variants `default` (correct) and `wrong` |
 
-`http_type.py` is not imported by `__init__.py` of `test_types` through `FrameworkTestType` (it is not a TechEmpower-derived class); it is a plain module like the pure part of `algorithm_type.py`.
+The registry sits in `toolset/utils/` next to `jsonschema_lite.py` because importing the `toolset.benchmark.test_types` package pulls in `requests` (through `results.py`) and the checker is stdlib only. `http_type.py` is a plain module in `test_types/` with no TechEmpower-derived class and no `requests` import.
 
 ## Contracts
 

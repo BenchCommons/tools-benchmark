@@ -33,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 from toolset.utils.jsonschema_lite import validate  # noqa: E402
+from toolset.utils.test_type_registry import needs_runner  # noqa: E402
 
 SCHEMAS = os.path.join(os.path.dirname(HERE), 'schema')
 SUPPORTED_CONTRACT = (1, 1)
@@ -214,7 +215,7 @@ def check(root, skip_index=False):
                 canonical = f.read()
         else:
             bad(canonical_path, 'runner', 'canonical runner not found')
-    elif 'http' not in manifest['testTypes'] or len(manifest['testTypes']) > 1:
+    elif needs_runner(manifest['testTypes']):
         bad(manifest_path, 'manifest', 'runner is required unless the catalog is http-only')
 
     config_schema = _schema('benchmark_config.schema.json')
