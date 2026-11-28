@@ -315,7 +315,7 @@ def check(root, skip_index=False):
             if catalog_schema is not None:
                 try:
                     catalog_errors = validate(meta, catalog_schema, registry=registry)
-                except (ValueError, TypeError, KeyError, AttributeError, re.error) as e:
+                except (ValueError, TypeError, KeyError, AttributeError, RecursionError, re.error) as e:
                     bad(os.path.join(root, manifest['metadata']['schema']), 'metadata',
                         f'schema cannot be applied: {e}')
                     catalog_schema = None

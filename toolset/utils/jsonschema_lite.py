@@ -36,14 +36,20 @@ def _resolve(ref, root):
     return node
 
 
-def _walk(value, schema, root, path, out, registry=None):
+def _walk(value, schema, root, path, out, registry=None, seen=()):
     if '$ref' in schema:
         ref = schema['$ref']
+        # The same $ref reached again for the same value makes no progress: a
+        # cycle. A recursive schema (a tree) reaches it with a child value.
+        key = (id(value), id(root), ref if isinstance(ref, str) else repr(ref))
+        if key in seen:
+            raise ValueError(f'circular $ref {ref!r}')
+        seen = seen + (key,)
         if isinstance(ref, str) and ref.startswith('#/'):
-            _walk(value, _resolve(ref, root), root, path, out, registry)
+            _walk(value, _resolve(ref, root), root, path, out, registry, seen)
         elif isinstance(ref, str) and registry and ref in registry:
             target = registry[ref]
-            _walk(value, target, target, path, out, registry)
+            _walk(value, target, target, path, out, registry, seen)
         else:
             raise ValueError(f'unsupported $ref {ref!r}')
     where = path or '/'
@@ -69,21 +75,21 @@ def _walk(value, schema, root, path, out, registry=None):
         extra = schema.get('additionalProperties', True)
         for key, item in value.items():
             if key in props:
-                _walk(item, props[key], root, f"{path}/{key}", out, registry)
+                _walk(item, props[key], root, f"{path}/{key}", out, registry, seen)
             elif extra is False:
                 out.append(f"{path}/{key}: unexpected property")
             elif isinstance(extra, dict):
-                _walk(item, extra, root, f"{path}/{key}", out, registry)
+                _walk(item, extra, root, f"{path}/{key}", out, registry, seen)
     if isinstance(value, list):
         if len(value) < schema.get('minItems', 0):
             out.append(f"{where}: fewer than {schema['minItems']} items")
         if 'items' in schema:
             for i, item in enumerate(value):
-                _walk(item, schema['items'], root, f"{path}/{i}", out, registry)
+                _walk(item, schema['items'], root, f"{path}/{i}", out, registry, seen)
     for sub in schema.get('allOf', []):
-        _walk(value, sub, root, path, out, registry)
+        _walk(value, sub, root, path, out, registry, seen)
     if 'if' in schema and not validate(value, schema['if'], root, registry):
-        _walk(value, schema.get('then', {}), root, path, out, registry)
+        _walk(value, schema.get('then', {}), root, path, out, registry, seen)
 
 
 def validate(instance, schema, root=None, registry=None):

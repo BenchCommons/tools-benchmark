@@ -457,3 +457,48 @@ def test_index_entry_without_version_is_accepted_by_the_entry_check():
     doc = {"schemaVersion": 1, "generatedFrom": "x",
            "k": [{"id": "a", "path": "p", "benchmark": {"status": "active"}}]}
     assert check_catalog.check_index_entries(doc, "k") == []
+
+
+# --- cyclic $ref in metadata.schema: controlled diagnostic, no traceback ---
+
+CYCLIC_SCHEMAS = {
+    "self": {"$ref": "#"},
+    "self-defs": {"$defs": {"a": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"},
+    "mutual": {"$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}},
+               "allOf": [{"$ref": "#/$defs/a"}]},
+    "through-allof": {"$defs": {"a": {"allOf": [{"$ref": "#/$defs/a"}]}},
+                      "$ref": "#/$defs/a"},
+}
+
+
+@pytest.mark.parametrize("name", sorted(CYCLIC_SCHEMAS))
+def test_cyclic_ref_in_catalog_schema_fails_without_traceback(ssg, name):
+    _schema_path(ssg).write_text(json.dumps(CYCLIC_SCHEMAS[name]))
+    run = subprocess.run([sys.executable, str(ROOT / "tools" / "check_catalog.py"), str(ssg)],
+                         capture_output=True, text=True)
+    assert run.returncode == 1 and "Traceback" not in run.stderr
+    lines = [x for x in run.stdout.splitlines() if "schema cannot be applied" in x]
+    assert len(lines) == 1 and lines[0].startswith("schema/generator.schema.json: metadata: ")
+
+
+def test_recursive_ref_that_consumes_input_is_still_valid(ssg):
+    node = {"$defs": {"node": {"type": "object", "properties": {
+        "children": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+        "label": {"type": "string"}}}},
+        "allOf": [{"$ref": BASE_REF}],
+        "properties": {"tree": {"$ref": "#/$defs/node"}}}
+    _schema_path(ssg).write_text(json.dumps(node))
+    good = {"label": "a", "children": [{"label": "b", "children": [{"children": []}]}]}
+    _edit(ssg / "Go/hugo/generator.json", lambda d: d.update(tree=good))
+    assert check_catalog.check(str(ssg)) == []
+    bad_tree = {"children": [{"children": [{"label": 5}]}]}
+    _edit(ssg / "Go/hugo/generator.json", lambda d: d.update(tree=bad_tree))
+    assert check_catalog.check(str(ssg)) == [
+        "Go/hugo/generator.json: metadata: /tree/children/0/children/0/label: expected string"]
+
+
+def test_ref_to_the_base_schema_is_still_resolved(ssg):
+    _schema_path(ssg).write_text(json.dumps({"allOf": [{"$ref": BASE_REF}]}))
+    assert check_catalog.check(str(ssg)) == []
+    _edit(ssg / "Go/hugo/generator.json", lambda d: d.pop("language"))
+    assert any("language" in x for x in check_catalog.check(str(ssg)))
