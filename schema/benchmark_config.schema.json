@@ -45,7 +45,13 @@
           "if": {"required": ["test_type"], "properties": {"test_type": {"const": "http"}}},
           "then": {
             "required": ["port"],
-            "properties": {"port": {"type": "integer", "minimum": 1}}
+            "properties": {"port": {"type": "integer", "minimum": 1}},
+            "anyOf": [
+              {"required": ["json_url"]}, {"required": ["plaintext_url"]},
+              {"required": ["db_url"]}, {"required": ["query_url"]},
+              {"required": ["fortune_url"]}, {"required": ["update_url"]},
+              {"required": ["cached_query_url"]}
+            ]
           }
         }
       ]
