@@ -207,6 +207,19 @@ def _verify_plaintext(base_url, route, do_fetch, date_delay):
 _RULES = {'json': _verify_json, 'plaintext': _verify_plaintext}
 
 
+def unsupported_reason(endpoint, test):
+    """Why the cell cannot be verified (spec 010 R-14), or None. Needs no server."""
+    info = ENDPOINTS.get(endpoint)
+    if info is None:
+        return f'unknown endpoint {endpoint!r}'
+    if info.stage not in VERIFIED_STAGES:
+        return f'stage {info.stage}: declared, not verified'
+    route = (test or {}).get(info.url_key)
+    if not isinstance(route, str) or not route:
+        return f'no {info.url_key} in benchmark_config.json'
+    return None
+
+
 def verify_cell(endpoint, base_url, test, do_fetch=fetch, date_delay=3.0):
     """Outcome of one cell `(endpoint)` against a running server.
 
@@ -214,14 +227,10 @@ def verify_cell(endpoint, base_url, test, do_fetch=fetch, date_delay=3.0):
     Stage B and C endpoints, unknown endpoints and endpoints with no URL key
     are `unsupported` (spec 010 R-14). A warning never fails a cell.
     """
-    info = ENDPOINTS.get(endpoint)
-    if info is None:
-        return Outcome(UNSUPPORTED, f'unknown endpoint {endpoint!r}')
-    if info.stage not in VERIFIED_STAGES:
-        return Outcome(UNSUPPORTED, f'stage {info.stage}: declared, not verified')
-    route = (test or {}).get(info.url_key)
-    if not isinstance(route, str) or not route:
-        return Outcome(UNSUPPORTED, f'no {info.url_key} in benchmark_config.json')
+    reason = unsupported_reason(endpoint, test)
+    if reason:
+        return Outcome(UNSUPPORTED, reason)
+    route = test[ENDPOINTS[endpoint].url_key]
     findings = _RULES[endpoint](base_url.rstrip('/'), route, do_fetch, date_delay)
     failures = [f for f in findings if f.level == 'fail']
     if failures:

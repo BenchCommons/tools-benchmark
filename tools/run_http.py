@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Verify one `http` endpoint of one catalog implementation in Docker (spec 011).
+
+    python3 tools/run_http.py <catalog-dir> <implementation-dir> --endpoint json
+        [--variant default] [--out DIR] [--build-timeout 1800]
+        [--start-timeout 120] [--date-delay 3]
+
+Reference path for the server model, not the benchmarker: it builds the
+variant's image, starts it as a named container with the config `port`
+published on a free local port, waits until it answers HTTP, verifies the endpoint
+untimed and always kills the container. `<implementation-dir>` is a directory
+relative to the catalog root that holds `benchmark_config.json` (for example
+`Go/gin`); catalog ids are not resolved here. Writes raw.txt (the BENCH_
+marker line) and result.json to --out. Exit 0 only when the endpoint is
+`verified`; `failed` and `unsupported` (stage B and C endpoints, a missing URL
+key) exit 1. Nothing is timed: no load is applied and no timing key is written.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import time  # noqa: E402
+from docker_util import free_port, kill_container  # noqa: E402
+from toolset.benchmark.test_types import http_type  # noqa: E402
+
+VARIANT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+
+
+def load_test(impl_dir, variant):
+    """(framework, test entry) for `variant` in benchmark_config.json, or SystemExit."""
+    path = os.path.join(impl_dir, 'benchmark_config.json')
+    try:
+        with open(path, encoding='utf-8') as f:
+            config = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f'{path}: cannot read JSON: {e}')
+    tests = config.get('tests') if isinstance(config, dict) else None
+    entry = tests[0].get(variant) if isinstance(tests, list) and tests and isinstance(tests[0], dict) else None
+    if not isinstance(entry, dict):
+        raise SystemExit(f'{path}: no test variant {variant!r}')
+    framework = config.get('framework')
+    if not isinstance(framework, str) or not framework:
+        raise SystemExit(f'{path}: "framework" must be a non-empty string')
+    return framework, entry
+
+
+def dockerfile_for(framework, variant, test):
+    """TechEmpower naming: <framework>.dockerfile for `default`,
+    <framework>-<variant>.dockerfile otherwise, or the `dockerfile` override."""
+    override = test.get('dockerfile')
+    if isinstance(override, str) and override:
+        return override
+    return f'{framework}.dockerfile' if variant == 'default' else f'{framework}-{variant}.dockerfile'
+
+
+def resolve_impl(root, rel):
+    if os.path.isabs(rel) or '..' in rel.replace('\\', '/').split('/') or '\0' in rel:
+        raise SystemExit(f'implementation directory {rel!r} must be relative to the catalog and free of ..')
+    path = os.path.join(root, rel)
+    if not os.path.isdir(path) or not os.path.realpath(path).startswith(os.path.realpath(root) + os.sep):
+        raise SystemExit(f'implementation directory {rel!r} not found in {root}')
+    return path
+
+
+def validate_args(args):
+    if args.endpoint not in http_type.ENDPOINTS:
+        raise SystemExit(f'--endpoint must be one of {", ".join(http_type.ENDPOINTS)}')
+    if not VARIANT_RE.match(args.variant):
+        raise SystemExit(f'invalid variant {args.variant!r}')
+    for name in ('build_timeout', 'start_timeout'):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value <= 0:
+            raise SystemExit(f'--{name.replace("_", "-")} must be a finite positive number')
+    if not math.isfinite(args.date_delay) or args.date_delay < 0:
+        raise SystemExit('--date-delay must be a finite number, 0 or more')
+
+
+def main(argv, fetch=http_type.fetch):
+    ap = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
+    ap.add_argument('catalog_dir')
+    ap.add_argument('implementation')
+    ap.add_argument('--endpoint', required=True)
+    ap.add_argument('--variant', default='default')
+    ap.add_argument('--out', default=None)
+    ap.add_argument('--build-timeout', type=float, default=1800)
+    ap.add_argument('--start-timeout', type=float, default=120)
+    ap.add_argument('--date-delay', type=float, default=3.0)
+    args = ap.parse_args(argv)
+    validate_args(args)
+
+    root = os.path.abspath(args.catalog_dir)
+    impl = resolve_impl(root, args.implementation)
+    framework, test = load_test(impl, args.variant)
+    out = args.out or os.path.join(root, 'results', 'http', args.implementation.replace(os.sep, '.'),
+                                   args.variant)
+    os.makedirs(out, exist_ok=True)
+
+    reason = http_type.unsupported_reason(args.endpoint, test)
+    url = None
+    if reason:  # decided from the config alone: nothing is built or started
+        outcome = http_type.Outcome(http_type.UNSUPPORTED, reason)
+    else:  # a verifiable cell: build, start, verify, always stop
+        outcome, url = run_container(args, impl, framework, test, fetch)
+    markers = outcome.markers(args.endpoint, url)
+    doc = {'implementation': args.implementation, 'variant': args.variant,
+           'cell': {'endpoint': args.endpoint}, 'status': outcome.status,
+           'reason': outcome.reason, 'findings': [f.as_dict() for f in outcome.findings]}
+    with open(os.path.join(out, 'raw.txt'), 'w', encoding='utf-8') as f:
+        f.write('\n'.join(markers) + '\n')
+    with open(os.path.join(out, 'result.json'), 'w', encoding='utf-8') as f:
+        json.dump(doc, f, indent=2)
+    print(json.dumps(doc))
+    return 0 if outcome.status == http_type.VERIFIED else 1
+
+
+def wait_until_serving(url, accept, fetch, timeout, interval=0.5):
+    """True once `url` answers an HTTP request, False after `timeout` seconds.
+
+    A TCP connect is not enough: Docker's port proxy accepts connections on the
+    published port before the server inside the container is listening.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        if fetch(url, accept).status is not None:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+
+
+def run_container(args, impl, framework, test, fetch):
+    """(Outcome, url) for a verifiable cell. The container never outlives the call."""
+    port = test.get('port')
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        return http_type.Outcome(http_type.FAILED, 'benchmark_config.json: port must be an integer 1-65535'), None
+    dockerfile = os.path.join(impl, dockerfile_for(framework, args.variant, test))
+    if not os.path.isfile(dockerfile):
+        return http_type.Outcome(http_type.FAILED, f'dockerfile not found: {os.path.basename(dockerfile)}'), None
+    image = 'bench-catalog/' + re.sub(r'[^a-z0-9._-]', '-', f'{framework}-{args.variant}'.lower()) + ':local'
+    name = f'bench-http-{uuid.uuid4().hex[:12]}'
+    host_port = free_port()
+    url = f'http://127.0.0.1:{host_port}'
+    started = False
+    try:
+        build = subprocess.run(['docker', 'build', '-q', '-t', image, '-f', dockerfile, impl],
+                               stdout=subprocess.DEVNULL, timeout=args.build_timeout)
+        if build.returncode:
+            return http_type.Outcome(http_type.FAILED, f'build failed (exit {build.returncode})'), None
+        started = True
+        run = subprocess.run(['docker', 'run', '-d', '--rm', '--name', name,
+                              '-p', f'127.0.0.1:{host_port}:{port}', image],
+                             capture_output=True, text=True, timeout=60)
+        if run.returncode:
+            return http_type.Outcome(http_type.FAILED, f'docker run failed (exit {run.returncode})'), None
+        route = test[http_type.ENDPOINTS[args.endpoint].url_key]
+        if not wait_until_serving(url + route, args.endpoint, fetch, args.start_timeout):
+            return http_type.Outcome(
+                http_type.FAILED, f'no HTTP response on port {port} within {args.start_timeout:g} s'), None
+        return http_type.verify_cell(args.endpoint, url, test, fetch, args.date_delay), url
+    except subprocess.TimeoutExpired as e:
+        return http_type.Outcome(http_type.FAILED, f'timeout: {e.cmd[1]} exceeded {e.timeout:g} s'), None
+    finally:
+        if started:
+            kill_container(name)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

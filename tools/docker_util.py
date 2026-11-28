@@ -6,7 +6,6 @@ Stdlib only. Nothing here knows about a test type: `run_algorithm.py` and
 import socket
 import subprocess
 import sys
-import time
 
 
 def kill_container(name):
@@ -22,16 +21,3 @@ def free_port():
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
         return s.getsockname()[1]
-
-
-def wait_for_port(host, port, timeout, interval=0.25):
-    """True once `host:port` accepts a connection, False after `timeout` seconds."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            with socket.create_connection((host, port), timeout=1):
-                return True
-        except OSError:
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(interval)
