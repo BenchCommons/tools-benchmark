@@ -27,6 +27,7 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from toolset.benchmark.test_types import algorithm_type  # noqa: E402
+from docker_util import kill_container  # noqa: E402,F401
 
 ALGORITHM_RE = re.compile(r'^[a-z0-9][a-z0-9-]*$')
 IMPL_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
@@ -87,14 +88,6 @@ def expected_checksum(path, n):
     if not isinstance(sha, str):
         raise SystemExit(f'{path}: cells[{n!r}].sha256 must be a string')
     return sha
-
-
-def kill_container(name):
-    """Stop a container whose `docker run` client was killed by a timeout."""
-    try:
-        subprocess.run(['docker', 'kill', name], capture_output=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        print(f'could not kill container {name}', file=sys.stderr)
 
 
 def find_implementation(root, impl_id):

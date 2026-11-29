@@ -1,0 +1,20 @@
+{
+  "framework": "stdlib-server",
+  "tests": [{
+    "default": {
+      "json_url": "/json", "plaintext_url": "/plaintext", "db_url": "/db",
+      "port": 8080, "approach": "Realistic", "classification": "Micro",
+      "database": "None", "framework": "stdlib-server", "language": "Python",
+      "display_name": "stdlib-server", "notes": "", "versus": ""
+    },
+    "wrong": {
+      "json_url": "/json", "plaintext_url": "/plaintext",
+      "port": 8080, "approach": "Realistic", "classification": "Micro",
+      "database": "None", "framework": "stdlib-server", "language": "Python",
+      "display_name": "stdlib-server (wrong json body)", "notes": "", "versus": ""
+    },
+    "bad-port": {
+      "json_url": "/json", "port": 9090, "framework": "stdlib-server", "language": "Python"
+    }
+  }]
+}
