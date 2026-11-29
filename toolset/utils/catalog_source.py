@@ -190,8 +190,16 @@ def checkout_state(root):
     if not _plain_config(root):
         return head.stdout.strip(), None
     status = _git(root, '--no-optional-locks', 'status', '--porcelain')
-    dirty = bool(status.stdout.strip()) if not status.returncode else None
-    return head.stdout.strip(), dirty
+    if status.returncode:
+        return head.stdout.strip(), None
+    # a modified file can be hidden from `status` with assume-unchanged or skip-worktree
+    # (`ls-files -v` marks those with a lowercase letter or S)
+    hidden = _git(root, 'ls-files', '-v')
+    if hidden.returncode:
+        return head.stdout.strip(), None
+    flagged = any(line[:1] not in ('H', 'M', 'R', 'C', 'K', '?') and line[:1] != ''
+                  for line in hidden.stdout.splitlines())
+    return head.stdout.strip(), bool(status.stdout.strip()) or flagged
 
 
 def _is_unborn(root):
@@ -232,7 +240,11 @@ def materialize(lock, catalog_id, dest, remote=None):
     if os.path.exists(dest) and not os.path.isdir(dest):
         raise CatalogError(f'{dest} exists and is not a directory')
     if os.path.isdir(dest) and _is_unborn(dest):
-        pass  # a `git init` left by a fetch that failed earlier: fetch again
+        # a `git init` left by a fetch that failed earlier: fetch again, but only into a
+        # config that cannot name a program (a smudge filter would run on checkout)
+        if not _plain_config(dest):
+            raise CatalogError(f'{dest} is an empty repository whose git config is not plain; '
+                               'not fetching into it')
     elif os.path.isdir(dest) and os.listdir(dest):
         commit, dirty = checkout_state(dest)
         if commit is None:

@@ -431,6 +431,30 @@ def test_ordinary_clone_config_is_plain(tmp_path):
     assert cs.checkout_state(str(clone))[1] is False
 
 
+def test_materialize_does_not_fetch_into_an_unborn_repo_with_a_program_in_its_config(tmp_path):
+    marker = tmp_path / "pwned"
+    src = tmp_path / "src"
+    sha = _repo(src, {"README.md": "x\n", ".gitattributes": "* filter=trap\n"})
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    _git(dest, "init", "-q")
+    _git(dest, "config", "filter.trap.smudge", f"touch {marker}; cat")
+    _git(dest, "config", "filter.trap.required", "false")
+    with pytest.raises(cs.CatalogError, match="git config is not plain"):
+        cs.materialize(_locked(sha), "ssg", str(dest), remote=str(src))
+    assert not marker.exists() and os.listdir(dest) == [".git"]
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_a_file_hidden_from_status_still_makes_the_tree_dirty(tmp_path, flag):
+    repo = tmp_path / "r"
+    sha = _repo(repo)
+    (repo / "README.md").write_text("modified and hidden\n")
+    _git(repo, "update-index", flag, "README.md")
+    assert _git(repo, "status", "--porcelain") == ""  # git itself reports nothing
+    assert cs.checkout_state(str(repo)) == (sha, True)
+
+
 # --- toolset wiring: --catalog-dir, lang_root, results.json (spec 012 R-4, R-8) ---
 
 def _args(**kw):
