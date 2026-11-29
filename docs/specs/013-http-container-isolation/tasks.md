@@ -10,4 +10,5 @@ Spec: [spec.md](spec.md). Plan: [plan.md](plan.md). Issue: #62. Signed Conventio
 - [x] 6 Fixture `probe` variant, Docker E2E and negative control (R-9, acceptance 3); CI job `catalog-http-e2e` already runs `tests/test_run_http.py`.
 - [x] 7 README `http` bullet.
 - [x] 7a Declared volumes as bounded tmpfs, `docker rm -fv` (R-10, acceptance 3a); fixture variants `volume`, `volume-wrong`, `volume-bad-port`.
+- [x] 7b Seeded VOLUME paths fail before running (never-started seed check), one path rule (`//`, system and Docker-managed destinations), forwarder image without `VOLUME`, clear inspect timeouts (R-10, R-10a); fixture `volume-seeded`.
 - [ ] 8 After #59 merges: rebase onto the default branch and retarget the PR.

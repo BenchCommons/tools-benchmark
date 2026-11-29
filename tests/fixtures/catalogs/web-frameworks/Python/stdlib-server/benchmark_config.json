@@ -27,6 +27,10 @@
       "json_url": "/json", "port": 8080, "framework": "stdlib-server", "language": "Python",
       "display_name": "stdlib-server (VOLUME /data, wrong body)"
     },
+    "volume-seeded": {
+      "json_url": "/json", "port": 8080, "framework": "stdlib-server", "language": "Python",
+      "display_name": "stdlib-server (ships files at VOLUME /data)"
+    },
     "volume-bad-port": {
       "json_url": "/json", "port": 9090, "framework": "stdlib-server", "language": "Python",
       "display_name": "stdlib-server (VOLUME /data, never answers on 9090)"

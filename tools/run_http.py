@@ -180,6 +180,21 @@ def run_container(args, impl, framework, test, fetch):
             raise _Step(f'{what} failed (exit {done.returncode})'
                         + (f': {done.stderr.strip().splitlines()[-1]}' if done.stderr.strip() else ''))
 
+    seed_check = f'bench-http-{run_id}-seed'
+
+    def image_volumes(ref, label):
+        try:
+            done = subprocess.run(http_runtime.image_volumes_args(ref), capture_output=True,
+                                  text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            raise _Step(f'timeout: docker image inspect of the volumes of {label} exceeded 60 s') from None
+        if done.returncode:
+            raise _Step(f'cannot inspect the volumes of {label} (exit {done.returncode})')
+        try:
+            return http_runtime.parse_volumes(done.stdout)
+        except ValueError as e:
+            raise _Step(str(e) if label == 'the image' else f'{label}: {e}') from None
+
     def terminated(signum, frame):
         # SIGTERM (CI cancel, `timeout`, docker stop of a wrapper) must still clean up
         raise _Terminated(signum)
@@ -191,20 +206,32 @@ def run_container(args, impl, framework, test, fetch):
         if build.returncode:
             return http_type.Outcome(http_type.FAILED, f'build failed (exit {build.returncode})'), None
         # declared VOLUMEs become bounded tmpfs; anything unreadable fails before a run (spec 013 R-10)
-        inspected = subprocess.run(http_runtime.image_volumes_args(image), capture_output=True,
-                                   text=True, timeout=60)
-        if inspected.returncode:
-            return http_type.Outcome(http_type.FAILED, 'cannot inspect the image volumes '
-                                     f'(exit {inspected.returncode})'), None
         try:
-            volumes = http_runtime.parse_volumes(inspected.stdout)
-        except ValueError as e:
+            volumes = image_volumes(image, 'the image')
+        except _Step as e:
             return http_type.Outcome(http_type.FAILED, str(e)), None
+        if volumes:
+            created.append('seed-check')
+            seeded = seeded_volumes(seed_check, image, volumes)
+            if seeded:
+                listing = ', '.join(
+                    f'{p} ({"100 or more entries" if n >= 100 else f"{n} entr" + ("y" if n == 1 else "ies")})'
+                    for p, n in seeded)
+                return http_type.Outcome(http_type.FAILED, (
+                    f'image ships files at VOLUME {listing}; a VOLUME path is an empty bounded tmpfs '
+                    'in the service, so these files would be hidden. Move them outside the VOLUME '
+                    'path, or remove the VOLUME instruction, or create them at start-up')), None
         # the forwarder image is BT's, not the catalog's: have it before anything runs
         present = subprocess.run(http_runtime.image_present_args(args.forwarder_image),
                                  capture_output=True, text=True, timeout=60)
         if present.returncode:
             docker(http_runtime.pull_args(args.forwarder_image), timeout=600, what='docker pull')
+        # a custom forwarder image must not bring a disk-backed anonymous volume either
+        forwarder_volumes = image_volumes(args.forwarder_image, 'the forwarder image')
+        if forwarder_volumes:
+            return http_type.Outcome(http_type.FAILED, (
+                f'the forwarder image {args.forwarder_image} declares VOLUME '
+                f'{", ".join(forwarder_volumes)}; use an image without VOLUME instructions')), None
         created.append('network')
         docker(http_runtime.network_create_args(network), what='docker network create')
         created.append('service')
@@ -230,6 +257,8 @@ def run_container(args, impl, framework, test, fetch):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         old_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
+            if 'seed-check' in created:
+                remove_container(seed_check)
             if 'service' in created:
                 remove_container(name)
             if 'forwarder' in created:
@@ -243,6 +272,46 @@ def run_container(args, impl, framework, test, fetch):
 
 class _Terminated(BaseException):
     """SIGTERM arrived during run_container; raised so that `finally` cleans up."""
+
+
+def seeded_volumes(container, image, volumes, timeout=120):
+    """[(path, entries)] for declared VOLUME paths where the image ships files.
+
+    Creates (never starts) `container` from `image` with the service's mounts and
+    streams `docker cp` of each path, stopping at the first entry below the path.
+    Raises _Step when Docker fails. The caller removes the container.
+    """
+    import tarfile
+    try:
+        made = subprocess.run(http_runtime.seed_check_create_args(container, image, volumes),
+                              capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise _Step('timeout: docker create of the volume seed check exceeded 60 s') from None
+    if made.returncode:
+        raise _Step(f'docker create of the volume seed check failed (exit {made.returncode})')
+    seeded = []
+    for path in volumes:
+        proc = subprocess.Popen(http_runtime.copy_out_args(container, path),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        entries = 0
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
+                for member in tar:
+                    if '/' in member.name.strip('/'):
+                        entries += 1
+                        if entries >= 100:  # enough to know; do not read a large tree
+                            break
+        except (tarfile.TarError, OSError):
+            entries = entries or 0
+        finally:
+            proc.kill()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+        if entries:
+            seeded.append((path, entries))
+    return seeded
 
 
 class _Step(Exception):

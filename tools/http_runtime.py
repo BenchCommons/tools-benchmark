@@ -96,6 +96,36 @@ MAX_VOLUMES = 8
 _VOLUME_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]+')
 
 
+# Destinations a tmpfs must never cover: kernel and device file systems, and the files
+# Docker itself manages in every container.
+SYSTEM_DESTINATIONS = ('/proc', '/sys', '/dev')
+DOCKER_MANAGED_FILES = ('/etc/hosts', '/etc/hostname', '/etc/resolv.conf')
+
+
+def volume_path_problem(path):
+    """Why `path` cannot be a declared volume (one rule for every image), or None.
+
+    A plain absolute POSIX path: letters, digits, `.`, `_`, `-` and `/`, starting
+    with exactly one `/`, no empty, `.` or `..` segment, not `/`, not under
+    /proc, /sys or /dev, not a file Docker manages. This also keeps `,` and `:`
+    out of the `--tmpfs <path>:<options>` argument.
+    """
+    if not isinstance(path, str) or not _VOLUME_PATH_RE.fullmatch(path):
+        return 'only letters, digits, ".", "_", "-" and "/" in an absolute path'
+    if path.startswith('//'):
+        return 'a leading double slash is not a plain absolute path'
+    segments = path.rstrip('/').split('/')[1:]
+    if not segments or any(s in ('', '.', '..') for s in segments):
+        return 'no empty, "." or ".." segment, and not "/"'
+    normal = posixpath.normpath(path)
+    for system in SYSTEM_DESTINATIONS:
+        if normal == system or normal.startswith(system + '/'):
+            return f'{system} is a system file system'
+    if normal in DOCKER_MANAGED_FILES:
+        return f'{normal} is managed by Docker'
+    return None
+
+
 def image_volumes_args(image):
     return ['docker', 'image', 'inspect', '--format', '{{json .Config.Volumes}}', image]
 
@@ -117,16 +147,33 @@ def parse_volumes(output):
         raise ValueError(f'cannot read the image volumes: {text[:80]!r}')
     paths = []
     for path in volumes:
-        normal = posixpath.normpath(path) if isinstance(path, str) else None
-        if not (isinstance(path, str) and _VOLUME_PATH_RE.fullmatch(path)) or normal == '/' \
-                or '..' in path.split('/') or '.' in path.split('/'):
-            raise ValueError(f'image declares an unsupported VOLUME {path!r} (plain absolute paths only)')
-        paths.append(normal)
+        problem = volume_path_problem(path)
+        if problem:
+            raise ValueError(f'image declares an unsupported VOLUME {path!r}: {problem}')
+        paths.append(posixpath.normpath(path))
     covered = {m.split(':', 1)[0] for m in SERVICE_TMPFS}
     extra = sorted(set(paths) - covered)
     if len(extra) > MAX_VOLUMES:
         raise ValueError(f'image declares {len(extra)} VOLUMEs; at most {MAX_VOLUMES} are supported')
     return extra
+
+
+def seed_check_create_args(name, image, volumes):
+    """`docker create` (never started) of the catalog image with the service's mounts.
+
+    Nothing in the image runs. `docker cp <name>:<path>` then shows what the image
+    itself ships at a declared VOLUME path, because a tmpfs is only mounted when a
+    container starts, and Docker creates no anonymous volume for a path that a
+    tmpfs covers. The container is removed with `docker rm -fv`.
+    """
+    tmpfs = []
+    for mount in SERVICE_TMPFS + volume_tmpfs(volumes):
+        tmpfs += ['--tmpfs', mount]
+    return ['docker', 'create', '--name', name, '--network', 'none'] + tmpfs + [image]
+
+
+def copy_out_args(container, path):
+    return ['docker', 'cp', f'{container}:{path}', '-']
 
 
 def volume_tmpfs(paths):

@@ -36,7 +36,8 @@ def _fetch_from(vector):
 def docker(monkeypatch):
     """Mocked docker: records every command; `state` steers the outcome."""
     state = SimpleNamespace(calls=[], build_rc=0, run_rc=0, timeout_on=None, port_open=True,
-                            fail_on=None, image_present=True, volumes="null")
+                            fail_on=None, image_present=True, volumes="null", seeded=[],
+                            forwarder_volumes="null")
 
     def fake(cmd, **kw):
         state.calls.append(cmd)
@@ -50,11 +51,19 @@ def docker(monkeypatch):
             rc = 1
         if op == state.fail_on:
             rc = 1
-        if op == "image volumes":
-            return SimpleNamespace(returncode=rc, stdout=state.volumes + "\n", stderr="")
+        if op in ("image volumes", "forwarder volumes"):
+            out = state.forwarder_volumes if op == "forwarder volumes" else state.volumes
+            return SimpleNamespace(returncode=rc, stdout=out + "\n", stderr="")
         return SimpleNamespace(returncode=rc, stdout="", stderr="")
 
     monkeypatch.setattr(run_http.subprocess, "run", fake)
+
+    def fake_seeded(container, image, volumes, timeout=120):
+        state.calls.append(["docker", "seed-check", container, image, *volumes])
+        if state.fail_on == "seed-check":
+            raise run_http._Step("docker create of the volume seed check failed (exit 1)")
+        return state.seeded
+    monkeypatch.setattr(run_http, "seeded_volumes", fake_seeded)
     monkeypatch.setattr(run_http, "wait_until_serving",
                         lambda url, accept, fetch, timeout, **k: state.port_open)
     return state
@@ -69,7 +78,7 @@ def _drive(tmp_path, *extra, fetch=None, endpoint="json", variant="default"):
 
 def _op(cmd):
     if cmd[1] == "image" and "{{json .Config.Volumes}}" in cmd:
-        return "image volumes"
+        return "forwarder volumes" if cmd[-1].startswith("python:") else "image volumes"
     return " ".join(cmd[1:3]) if cmd[1] in ("network", "image") else cmd[1]
 
 
@@ -79,8 +88,8 @@ def _kinds(state):
     return [_op(c) for c in state.calls]
 
 
-FULL = ["build", "image volumes", "image inspect", "network create", "run", "create",
-        "network connect", "start", "rm", "rm", "network rm"]
+FULL = ["build", "image volumes", "image inspect", "forwarder volumes", "network create", "run",
+        "create", "network connect", "start", "rm", "rm", "network rm"]
 
 
 def test_verified_cell(docker, tmp_path):
@@ -180,19 +189,22 @@ def test_run_failure_kills(docker, tmp_path):
     docker.run_rc = 125
     rc, doc, _ = _drive(tmp_path)
     assert rc == 1 and "docker run failed" in doc["reason"]
-    assert _kinds(docker) == ["build", "image volumes", "image inspect", "network create", "run",
-                              "rm", "network rm"]
+    assert _kinds(docker) == ["build", "image volumes", "image inspect", "forwarder volumes",
+                              "network create", "run", "rm", "network rm"]
 
 
 @pytest.mark.parametrize("step,kinds", [
     ("image volumes", ["build", "image volumes"]),
-    ("network create", ["build", "image volumes", "image inspect", "network create", "network rm"]),
-    ("create", ["build", "image volumes", "image inspect", "network create", "run", "create",
-                "rm", "rm", "network rm"]),
-    ("network connect", ["build", "image volumes", "image inspect", "network create", "run",
-                         "create", "network connect", "rm", "rm", "network rm"]),
-    ("start", ["build", "image volumes", "image inspect", "network create", "run", "create",
-               "network connect", "start", "rm", "rm", "network rm"]),
+    ("forwarder volumes", ["build", "image volumes", "image inspect", "forwarder volumes"]),
+    ("network create", ["build", "image volumes", "image inspect", "forwarder volumes",
+                        "network create", "network rm"]),
+    ("create", ["build", "image volumes", "image inspect", "forwarder volumes", "network create",
+                "run", "create", "rm", "rm", "network rm"]),
+    ("network connect", ["build", "image volumes", "image inspect", "forwarder volumes",
+                         "network create", "run", "create", "network connect", "rm", "rm",
+                         "network rm"]),
+    ("start", ["build", "image volumes", "image inspect", "forwarder volumes", "network create",
+               "run", "create", "network connect", "start", "rm", "rm", "network rm"]),
     ("pull", ["build", "image volumes", "image inspect", "pull"]),
 ])
 def test_a_failing_docker_step_fails_the_cell_and_cleans_up(docker, tmp_path, step, kinds):
@@ -207,6 +219,11 @@ def test_declared_volumes_become_bounded_tmpfs_on_the_service(docker, tmp_path):
     docker.volumes = '{"/data":{},"/srv/cache":{},"/tmp":{}}'
     rc, _, _ = _drive(tmp_path)
     assert rc == 0
+    kinds = _kinds(docker)
+    assert kinds[:3] == ["build", "image volumes", "seed-check"] and kinds.count("rm") == 3
+    check = next(c for c in docker.calls if c[1] == "seed-check")
+    assert check[-2:] == ["/data", "/srv/cache"]
+    assert ["docker", "rm", "-fv", check[2]] in docker.calls
     run = next(c for c in docker.calls if c[1] == "run")
     tmpfs = [run[i + 1] for i, a in enumerate(run) if a == "--tmpfs"]
     assert "/data:rw,noexec,nosuid,nodev,size=64m" in tmpfs
@@ -217,6 +234,17 @@ def test_declared_volumes_become_bounded_tmpfs_on_the_service(docker, tmp_path):
 
 @pytest.mark.parametrize("volumes,reason", [
     ('{"/":{}}', "unsupported VOLUME '/'"),
+    ('{"//data":{}}', "leading double slash"),
+    ('{"//":{}}', "unsupported VOLUME"),
+    ('{"/data//x":{}}', "empty"),
+    ('{"/proc":{}}', "/proc is a system file system"),
+    ('{"/proc/sys":{}}', "/proc is a system file system"),
+    ('{"/sys/fs/cgroup":{}}', "/sys is a system file system"),
+    ('{"/dev":{}}', "/dev is a system file system"),
+    ('{"/dev/shm":{}}', "/dev is a system file system"),
+    ('{"/etc/hosts":{}}', "managed by Docker"),
+    ('{"/etc/resolv.conf":{}}', "managed by Docker"),
+    ('{"/etc/hostname":{}}', "managed by Docker"),
     ('{"/data,size=10g":{}}', "unsupported VOLUME"),
     ('{"/a:b":{}}', "unsupported VOLUME"),
     ('{"relative":{}}', "unsupported VOLUME"),
@@ -233,10 +261,65 @@ def test_an_unsupported_declared_volume_fails_before_any_container(docker, tmp_p
     assert _kinds(docker) == ["build", "image volumes"]  # no network, no container
 
 
+@pytest.mark.parametrize("ok", ["/procfs", "/devdata", "/system", "/etc/hosts.d", "/data/"])
+def test_names_that_only_look_like_system_paths_are_accepted(docker, tmp_path, ok):
+    docker.volumes = '{"%s":{}}' % ok
+    rc, _, _ = _drive(tmp_path)
+    assert rc == 0
+
+
+def test_an_image_that_seeds_a_volume_fails_with_an_actionable_reason(docker, tmp_path):
+    docker.volumes = '{"/data":{},"/cache":{}}'
+    docker.seeded = [("/data", 3), ("/cache", 100)]
+    rc, doc, _ = _drive(tmp_path)
+    assert rc == 1 and doc["status"] == "failed"
+    assert "image ships files at VOLUME /data (3 entries), /cache (100 or more entries)" in doc["reason"]
+    assert "Move them outside the VOLUME path" in doc["reason"]
+    kinds = _kinds(docker)
+    assert kinds == ["build", "image volumes", "seed-check", "rm"]  # nothing ran, check removed
+
+
+def test_a_failing_seed_check_fails_closed_and_is_removed(docker, tmp_path):
+    docker.volumes = '{"/data":{}}'
+    docker.fail_on = "seed-check"
+    rc, doc, _ = _drive(tmp_path)
+    assert rc == 1 and "seed check failed" in doc["reason"]
+    assert _kinds(docker) == ["build", "image volumes", "seed-check", "rm"]
+
+
+def test_a_forwarder_image_with_a_volume_is_refused_before_anything_runs(docker, tmp_path):
+    docker.forwarder_volumes = '{"/var/lib/x":{}}'
+    rc, doc, _ = _drive(tmp_path, "--forwarder-image", "python:3.13-slim")
+    assert rc == 1 and "the forwarder image python:3.13-slim declares VOLUME /var/lib/x" in doc["reason"]
+    assert "network create" not in _kinds(docker) and "run" not in _kinds(docker)
+
+
+def test_an_unreadable_forwarder_volume_list_fails_closed(docker, tmp_path):
+    docker.forwarder_volumes = "garbage"
+    rc, doc, _ = _drive(tmp_path)
+    assert rc == 1 and "the forwarder image: cannot read the image volumes" in doc["reason"]
+
+
+@pytest.mark.parametrize("which,label", [("image volumes", "the image"),
+                                         ("forwarder volumes", "the forwarder image")])
+def test_a_volume_inspect_timeout_names_what_timed_out(docker, tmp_path, monkeypatch, which, label):
+    real = run_http.subprocess.run
+
+    def slow(cmd, **kw):
+        if _op(cmd) == which:
+            docker.calls.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        return real(cmd, **kw)
+    monkeypatch.setattr(run_http.subprocess, "run", slow)
+    rc, doc, _ = _drive(tmp_path)
+    assert rc == 1 and doc["reason"] == f"timeout: docker image inspect of the volumes of {label} exceeded 60 s"
+    assert "run" not in _kinds(docker)
+
+
 def test_an_image_volume_inspect_failure_fails_closed(docker, tmp_path):
     docker.fail_on = "image volumes"
     rc, doc, _ = _drive(tmp_path)
-    assert rc == 1 and "cannot inspect the image volumes" in doc["reason"]
+    assert rc == 1 and "cannot inspect the volumes of the image" in doc["reason"]
     assert _kinds(docker) == ["build", "image volumes"]
 
 
@@ -648,3 +731,40 @@ def test_e2e_sigterm_with_a_declared_volume_leaves_no_volume(tmp_path):
             proc.kill()
         proc.communicate()
     assert _left_over() == [] and _volumes() - before == set()
+
+
+
+@e2e
+def test_e2e_an_image_that_ships_files_at_a_volume_fails_before_running(tmp_path):
+    """spec 013 R-10: the image's /data/config/settings.txt would be hidden by the empty
+    tmpfs, so the cell fails with an actionable reason before the service starts, and no
+    container (the never-started seed check included), network or volume is left."""
+    before = _volumes()
+    run = _driver(tmp_path, "json", "volume-seeded")
+    assert run.returncode == 1, run.stdout + run.stderr
+    doc = json.loads((tmp_path / "result.json").read_text())
+    assert doc["status"] == "failed"
+    assert doc["reason"].startswith("image ships files at VOLUME /data (2 entries)"), doc["reason"]
+    assert "Move them outside the VOLUME path" in doc["reason"]
+    assert _volumes() - before == set() and _left_over() == []
+
+
+@e2e
+def test_e2e_the_seed_check_sees_image_files_and_runs_nothing(tmp_path):
+    image = "bench-catalog/seed-control:local"
+    built = subprocess.run(["docker", "build", "-q", "-t", image, "-f",
+                            str(CATALOG / IMPL / "stdlib-server-volume-seeded.dockerfile"),
+                            str(CATALOG / IMPL)], capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    name = f"bench-http-t{os.urandom(6).hex()}-seed"
+    before = _volumes()
+    try:
+        assert run_http.seeded_volumes(name, image, ["/data", "/app", "/nothing-here"]) == [
+            ("/data", 2), ("/app", 1)]
+        state = subprocess.run(["docker", "inspect", "--format", "{{.State.Status}}", name],
+                               capture_output=True, text=True).stdout.strip()
+        assert state == "created"  # never started: no catalog code ran
+        assert _volumes() - before == set()  # the tmpfs mounts stop Docker creating volumes
+    finally:
+        subprocess.run(["docker", "rm", "-fv", name], capture_output=True)
+    assert _left_over() == []
