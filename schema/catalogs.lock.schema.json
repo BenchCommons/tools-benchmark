@@ -21,7 +21,7 @@
       "additionalProperties": false,
       "properties": {
         "id": {"enum": ["ssg", "algorithms", "web-frameworks"]},
-        "repository": {"type": "string", "pattern": "^https://github\\.com/BenchCommons/[A-Za-z0-9._-]+$"},
+        "repository": {"type": "string", "pattern": "^https://github\\.com/BenchCommons/[A-Za-z0-9][A-Za-z0-9._-]*$"},
         "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "contract": {"enum": ["built-in", "manifest", "none"]},
         "testTypes": {"type": "array", "items": {"enum": ["datarate", "algorithm", "http"]}},

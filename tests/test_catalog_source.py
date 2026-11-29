@@ -74,6 +74,17 @@ def test_every_committed_commit_is_a_full_sha():
     (lambda d: d["catalogs"][0].update(repository="https://example.com/x/catalog-ssg"), "repository"),
     (lambda d: d["catalogs"][0].update(repository="https://github.com/other/catalog-ssg"), "repository"),
     (lambda d: d["catalogs"][0].update(repository="git@github.com:BenchCommons/catalog-ssg"), "repository"),
+    (lambda d: d["catalogs"][0].update(commit=SHA_A + "\n"), "commit"),
+    (lambda d: d["catalogs"][0].update(commit="\n" + SHA_A), "commit"),
+    (lambda d: d["catalogs"][0].update(repository="https://github.com/BenchCommons/catalog-ssg\n"), "repository"),
+    (lambda d: d["catalogs"][0].update(repository="https://github.com/BenchCommons/."), "repository"),
+    (lambda d: d["catalogs"][0].update(repository="https://github.com/BenchCommons/.."), "repository"),
+    (lambda d: d["catalogs"][0].update(repository="https://github.com/BenchCommons/.git"), "repository"),
+    (lambda d: d["catalogs"][0].update(repository="https://github.com/BenchCommons/catalog-ssg.git"), "repository"),
+    (lambda d: d["catalogs"][0].update(repository="https://github.com/BenchCommons/catalog-ssg/"), "repository"),
+    (lambda d: d["catalogs"][0].update(repository="https://github.com/BenchCommons/catalog-ssg/x"), "repository"),
+    (lambda d: d["catalogs"][0].update(repository="https://github.com/BenchCommons/"), "repository"),
+    (lambda d: d["catalogs"][0].update(repository="https://github.com/BenchCommons/a b"), "repository"),
     (lambda d: d["catalogs"][0].update(id="nope"), "id"),
     (lambda d: d.update(schemaVersion=2), "schemaVersion"),
     (lambda d: d["catalogs"][0].update(extra=1), "extra"),
@@ -91,6 +102,19 @@ def test_invalid_locks_are_rejected(mutate, fragment):
     mutate(doc)
     problems = cs.validate_lock(doc)
     assert problems and any(fragment in p for p in problems), problems
+
+
+def test_lock_validation_is_complete_string_even_where_the_schema_pattern_is_not():
+    # Python's `$` matches before a trailing newline, so validate_lock checks with fullmatch too
+    doc = _lock(commit=SHA_A + "\n")
+    assert any("40 lowercase hex characters, nothing else" in p for p in cs.validate_lock(doc))
+    doc = _lock(repository="https://github.com/BenchCommons/catalog-ssg.git")
+    assert any("plain name" in p for p in cs.validate_lock(doc))
+    for bad in (".", "..", ".git"):  # the schema pattern already refuses a name that starts with a dot
+        problems = cs.validate_lock(_lock(repository="https://github.com/BenchCommons/" + bad))
+        assert any("repository" in p for p in problems), bad
+    assert cs.validate_lock(_lock(repository="https://github.com/BenchCommons/catalog-ssg")) == []
+    assert cs.validate_lock(_lock(repository="https://github.com/BenchCommons/a.b_c-d")) == []
 
 
 def test_built_in_contract_needs_a_built_in_manifest():
@@ -258,6 +282,7 @@ def test_preflight_refuses_an_unrunnable_locked_id_and_a_missing_directory(tmp_p
 
 
 def _ssg_with_index(tmp_path, check):
+    tmp_path = pathlib.Path(tmp_path)
     root = tmp_path / "ssg"
     shutil_tree = ROOT / "tests/fixtures/catalogs/ssg-mini"
     import shutil
@@ -268,19 +293,40 @@ def _ssg_with_index(tmp_path, check):
     return str(root)
 
 
-def test_stale_index_fails_with_a_diagnostic_and_can_be_skipped(tmp_path):
-    root = _ssg_with_index(tmp_path, "echo index is older than the sources >&2; exit 3")
-    with pytest.raises(cs.CatalogError, match="stale index: `.*` exited 3: index is older than the sources"):
-        cs.preflight(root, "ssg")
-    assert cs.preflight(root, "ssg", skip_index=True)["name"] == "ssg"
-
-
-def test_current_index_passes_and_a_missing_index_file_is_stale(tmp_path):
-    root = _ssg_with_index(tmp_path, "true")
+def test_the_toolset_never_executes_the_catalog_index_check(tmp_path):
+    marker = tmp_path / "executed"
+    root = _ssg_with_index(tmp_path, f"touch {marker}; exit 3")
+    # the toolset container has the Docker socket: preflight only looks at files
     assert cs.preflight(root, "ssg")["name"] == "ssg"
+    assert cs.check_index(root, cs.load_manifest(root, "ssg")[0]) is None
+    assert not marker.exists()
+
+
+def test_a_missing_index_file_is_stale_without_running_anything(tmp_path):
+    marker = tmp_path / "executed"
+    root = _ssg_with_index(tmp_path, f"touch {marker}")
     os.remove(os.path.join(root, "generators.json"))
     with pytest.raises(cs.CatalogError, match="stale index: generators.json not found"):
         cs.preflight(root, "ssg")
+    assert cs.preflight(root, "ssg", skip_index=True)["name"] == "ssg"
+    assert not marker.exists()
+
+
+def test_index_check_tool_runs_the_command_and_reports_a_stale_index(tmp_path, capsys):
+    from tools import index_check
+    stale = _ssg_with_index(tmp_path / "a", "echo index is older than the sources >&2; exit 3")
+    assert index_check.main([stale, "--catalog", "ssg"]) == 1
+    assert "stale index: `echo index" in capsys.readouterr().out
+    current = _ssg_with_index(tmp_path / "b", "true")
+    assert index_check.main([current]) == 0
+    ran = tmp_path / "ran"
+    runs = _ssg_with_index(tmp_path / "c", f"touch {ran}")
+    assert index_check.main([runs]) == 0 and ran.exists()
+    assert index_check.main([str(tmp_path / "nope")]) == 1
+    assert "does not exist" in capsys.readouterr().out
+    algorithms = str(ROOT / "tests/fixtures/catalogs/algorithms")
+    assert index_check.main([algorithms]) == 1
+    assert "cannot run" in capsys.readouterr().out
 
 
 # --- provenance (spec 012 R-8) ---
@@ -431,13 +477,52 @@ def test_merge_refuses_different_catalogs():
         merge_results.merge([_result("a", SHA_A), other])
 
 
-def test_merge_takes_the_weakest_lock_state_and_ignores_legacy_inputs():
+def test_merge_takes_the_weakest_lock_state():
+    merged = merge_results.merge([
+        _result("a", SHA_A), _result("b", SHA_A, lock="dirty", dirty=True), _result("c", SHA_A)])
+    assert merged["catalog"]["lock"] == "dirty" and merged["catalog"]["dirty"] is True
+
+
+def test_merge_of_legacy_results_is_unchanged():
+    legacy = [_result("a", SHA_A), _result("b", SHA_A)]
+    for r in legacy:
+        del r["catalog"]
+    assert "catalog" not in merge_results.merge(legacy)
+
+
+def test_merge_refuses_a_mix_of_legacy_and_provenance_results():
     legacy = _result("c", SHA_A)
     del legacy["catalog"]
-    merged = merge_results.merge([
-        _result("a", SHA_A), _result("b", SHA_A, lock="dirty", dirty=True), legacy])
-    assert merged["catalog"]["lock"] == "dirty" and merged["catalog"]["dirty"] is True
-    assert "catalog" not in merge_results.merge([legacy])
+    with pytest.raises(cs.CatalogError, match="with and without catalog provenance"):
+        merge_results.merge([_result("a", SHA_A), legacy])
+    null_catalog = _result("d", SHA_A)
+    null_catalog["catalog"] = None  # a --parse of a run stored before spec 012
+    with pytest.raises(cs.CatalogError, match="with and without catalog provenance"):
+        merge_results.merge([_result("a", SHA_A), null_catalog])
+
+
+@pytest.mark.parametrize("bad", [None, "", "abc", "A" * 40, SHA_A + "\n", 7])
+def test_merge_fails_closed_on_an_unknown_source_commit(bad):
+    # two results from distinct catalogs that both lack a commit must not look identical
+    one, two = _result("a", bad), _result("b", bad)
+    with pytest.raises(cs.CatalogError, match="source commit is unknown"):
+        merge_results.merge([one, two])
+    with pytest.raises(cs.CatalogError, match="source commit is unknown"):
+        merge_results.merge([_result("a", SHA_A), one])
+    with pytest.raises(cs.CatalogError, match="source commit is unknown"):
+        merge_results.merge([one])
+
+
+def test_merge_cli_refuses_unknown_commits_and_writes_nothing(tmp_path, capsys):
+    paths = []
+    for n in range(2):
+        p = tmp_path / f"r{n}.json"
+        p.write_text(json.dumps(_result(f"g{n}", None)))
+        paths.append(str(p))
+    out = tmp_path / "out"
+    assert merge_results.main(["--out", str(out), *paths]) == 1
+    assert "source commit is unknown" in capsys.readouterr().out
+    assert not out.exists()
 
 
 def test_merge_cli_refuses_a_conflicting_round_and_writes_nothing(tmp_path, capsys):
@@ -491,45 +576,115 @@ def test_launcher_mounts_the_selected_catalog_and_passes_it_to_the_toolset():
     assert subprocess.run(["bash", "-n", str(ROOT / "ssgberk")]).returncode == 0
 
 
-def _run_launcher(tmp_path, *args):
+def _run_launcher(tmp_path, *args, fail_check=False):
+    """Run ssgberk with a fake docker; returns (completed, [argv of each `docker run`])."""
     fake = tmp_path / "bin"
     fake.mkdir(exist_ok=True)
+    log = tmp_path / "docker-runs.json"
+    log.write_text("")
     docker = fake / "docker"
-    docker.write_text('#!/bin/bash\ncase "$1" in network|build) cat >/dev/null </dev/null; exit 0;;\n'
-                      'run) shift; for a in "$@"; do printf "%s\\n" "$a"; done;; esac\n')
+    docker.write_text(
+        '#!/bin/bash\n'
+        'case "$1" in\n'
+        '  network|build) cat >/dev/null </dev/null; exit 0;;\n'
+        '  run) shift; printf "%s\\0" "$@" | python3 -c "import sys,json;'
+        'a=sys.stdin.buffer.read().split(b\'\\0\')[:-1];'
+        'open(sys.argv[1],\'a\').write(json.dumps([x.decode() for x in a])+\'\\n\')" "' + str(log) + '"\n'
+        '     case "$*" in *index_check.py*) [ -z "$FAKE_CHECK_FAILS" ] || { echo stale index: x; exit 1; };; esac;;\n'
+        'esac\n')
     docker.chmod(0o755)
     env = dict(os.environ, PATH=f"{fake}:{os.environ['PATH']}")
-    return subprocess.run(["/bin/bash", str(ROOT / "ssgberk"), *args], capture_output=True,
+    if fail_check:
+        env["FAKE_CHECK_FAILS"] = "1"
+    done = subprocess.run(["/bin/bash", str(ROOT / "ssgberk"), *args], capture_output=True,
                           text=True, env=env, cwd=tmp_path)
+    runs = [json.loads(line) for line in log.read_text().splitlines()]
+    return done, runs
 
 
 def test_launcher_mounts_an_explicit_catalog_dir_read_only(tmp_path):
     catalog = tmp_path / "my catalog"
     catalog.mkdir()
-    run = _run_launcher(tmp_path, "--catalog-dir", str(catalog), "--test", "hugo")
+    run, calls = _run_launcher(tmp_path, "--catalog-dir", str(catalog), "--test", "hugo")
     assert run.returncode == 0, run.stderr
-    argv = run.stdout.splitlines()
-    assert f"{catalog}:/catalog:ro" in argv
-    assert argv[-4:] == ["--test", "hugo", "--catalog-dir", "/catalog"]
-    assert str(catalog) not in argv[-4:]
+    main = calls[-1]
+    assert f"{catalog}:/catalog:ro" in main
+    assert main[-4:] == ["--test", "hugo", "--catalog-dir", "/catalog"]
+    assert str(catalog) not in main[-4:]
 
 
 def test_launcher_new_needs_a_writable_catalog_and_help_needs_none(tmp_path):
     catalog = tmp_path / "c"
     catalog.mkdir()
-    new = _run_launcher(tmp_path, "--catalog-dir", str(catalog), "--new")
-    assert f"{catalog}:/catalog:rw" in new.stdout.splitlines()
-    helped = _run_launcher(tmp_path, "--help")
-    assert helped.returncode == 0 and "/catalog" not in helped.stdout
+    _, calls = _run_launcher(tmp_path, "--catalog-dir", str(catalog), "--new")
+    assert f"{catalog}:/catalog:rw" in calls[-1]
+    helped, calls = _run_launcher(tmp_path, "--help")
+    assert helped.returncode == 0 and len(calls) == 1 and "/catalog" not in " ".join(calls[0])
 
 
 @pytest.mark.parametrize("args", [["--catalog-dir"], ["--catalog-dir", "--test", "hugo"],
                                   ["--catalog-dir="], ["--catalog"]])
 def test_launcher_rejects_a_missing_catalog_value(tmp_path, args):
-    run = _run_launcher(tmp_path, *args)
-    assert run.returncode == 1 and "needs" in run.stderr and "run" not in run.stdout.split()
+    run, calls = _run_launcher(tmp_path, *args)
+    assert run.returncode == 1 and "needs" in run.stderr and calls == []
 
 
 def test_launcher_refuses_a_locked_catalog_that_is_not_runnable(tmp_path):
-    run = _run_launcher(tmp_path, "--catalog", "algorithms", "--test", "x")
-    assert run.returncode == 1 and "not runnable" in run.stderr
+    run, calls = _run_launcher(tmp_path, "--catalog", "algorithms", "--test", "x")
+    assert run.returncode == 1 and "not runnable" in run.stderr and calls == []
+
+
+# --- isolation of catalog code (spec 012 R-6) ---
+
+def _check_and_main(tmp_path, *extra):
+    catalog = tmp_path / "cat"
+    catalog.mkdir(exist_ok=True)
+    done, calls = _run_launcher(tmp_path, "--catalog-dir", str(catalog), "--test", "hugo", *extra)
+    return done, calls, catalog
+
+
+def test_the_index_check_runs_in_an_isolated_container_before_the_toolset(tmp_path):
+    done, calls, catalog = _check_and_main(tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert len(calls) == 2
+    check, main = calls
+    joined = " ".join(check)
+    assert "index_check.py" in joined and check[check.index("--entrypoint") + 1] == "python3"
+    assert check[check.index("--network") + 1] == "none"
+    assert check[check.index("--cap-drop") + 1] == "ALL"
+    assert "no-new-privileges" in check[check.index("--security-opt") + 1]
+    assert "--read-only" in check and "--pids-limit" in check and "--memory" in check
+    assert "docker.sock" not in joined and not any(a == "-e" and "TOKEN" in b
+                                                   for a, b in zip(check, check[1:]))
+    # the catalog and every tool path are mounted read-only, and the whole tool checkout is not
+    mounts = [check[i + 1] for i, a in enumerate(check) if a == "-v"]
+    assert all(m.endswith(":ro") for m in mounts), mounts
+    assert f"{catalog}:/catalog:ro" in mounts
+    assert not any(m.endswith(":/FrameworkBenchmarks:ro") or m.endswith(":/FrameworkBenchmarks")
+                   for m in mounts)
+    assert not any("/.git" in m for m in mounts)
+    # the toolset itself never runs the check, and only it gets the socket
+    assert "index_check.py" not in " ".join(main)
+    assert any("docker.sock" in a for a in main)
+
+
+def test_a_failed_isolated_check_stops_the_run_before_the_toolset(tmp_path):
+    catalog = tmp_path / "cat"
+    catalog.mkdir()
+    done, calls = _run_launcher(tmp_path, "--catalog-dir", str(catalog), "--test", "hugo",
+                                fail_check=True)
+    assert done.returncode == 1 and "index check failed" in done.stderr
+    assert len(calls) == 1 and "index_check.py" in " ".join(calls[0])
+
+
+def test_no_index_check_skips_the_isolated_container_and_reaches_the_toolset(tmp_path):
+    done, calls, _ = _check_and_main(tmp_path, "--no-index-check")
+    assert done.returncode == 0 and len(calls) == 1 and "--no-index-check" in calls[0]
+
+
+def test_catalog_id_is_passed_to_the_isolated_check(tmp_path):
+    catalog = tmp_path / "cat"
+    catalog.mkdir()
+    _, calls = _run_launcher(tmp_path, "--catalog", "ssg", "--catalog-dir", str(catalog))
+    check = calls[0]
+    assert check[-3:] == ["/catalog", "--catalog", "ssg"]

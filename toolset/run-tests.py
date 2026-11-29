@@ -94,7 +94,7 @@ def build_parser():
         '--no-index-check',
         action='store_true',
         default=False,
-        help='Skip the catalog index check, which runs the index.check command of the catalog'
+        help='Skip the catalog index checks (./ssgberk runs the catalog index.check command in an isolated container)'
     )
 
     # Suite options

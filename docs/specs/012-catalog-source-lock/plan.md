@@ -13,12 +13,17 @@
 1. **`lock` has three values, `dirty` is separate.** `unlocked` covers every run that is not the locked commit, including a dirty tree at another commit; `dirty` the boolean still says whether the tree had changes. A run is `locked` only if both the commit and the tree match.
 2. **Commit comes from git, never from the lock.** A directory inside another repository returns no commit instead of the parent's.
 3. **Read-only mount.** The toolset builds from the catalog and writes results under the tool checkout. `--new` scaffolds a generator inside the catalog, so the launcher mounts read-write for that flag only. `--help` and `--clean` need no catalog and never fetch one. An interrupted first fetch leaves an empty `.git`, which `materialize` recognizes and fetches into again.
-4. **Index check runs catalog code by design.** The same trust as building its Dockerfiles; locked catalogs are pinned commits.
-5. **Merge rule is refuse, not warn.** Mixed commits would give rankings of two sources; the alternative (merge and mark) was not chosen.
+4. **Catalog code runs only in a sandbox.** Reviewing the first version showed the index command running inside the toolset container, which has `docker.sock` (root-equivalent on the host) and mounts the tool checkout. It now runs in a separate container started by the launcher (spec R-6). The sandbox is a host-side `docker run`, because the toolset cannot name host paths for a nested bind mount. The toolset keeps only the file-exists check. `tools/check_catalog.py` still runs `index.check` through the shell on the machine that runs it (spec 010 R-20, documented); it is for catalog CI, not for the toolset.
+5. **Merge rule is refuse, not warn.** Mixed commits would give rankings of two sources; the alternative (merge and mark) was not chosen. An unknown commit is refused too: `None == None` must not count as one source.
+6. **Complete-string validation.** The schema keeps portable `^...$` patterns, but Python's `$` matches before a trailing newline, so `validate_lock` also uses `re.fullmatch`.
 
 ## Conflicts with open work
 
-- PR #59 (spec 011) adds `docs/specs/011-*`, a CI job, `toolset/utils/test_type_registry.py` and edits `ROADMAP.md`, `README.md` and `ci.yml`. This spec uses number 012, touches none of its files except `README.md`, `ROADMAP.md` and `ci.yml` at different lines; a textual merge may need a manual resolution of adjacent hunks. `RUNNABLE_TEST_TYPES` here is a constant; when the registry lands it should be derived from it.
+`git merge-tree` of this branch with PR #59 (`matbrgz/generic-execution-rules`, spec 011) reports one textual conflict, in `README.md`: both PRs rewrite the single "Not there yet:" line of the catalog-contract section. `ci.yml` and `ROADMAP.md` merge cleanly (checked with `git merge-tree --write-tree`). Nothing is copied between the PRs. Whichever merges second resolves that line to:
+
+> Not there yet: per-catalog suites, load generation for `http`, a `catalog.json` in `catalog-ssg` (BT keeps a built-in `ssg` manifest meanwhile), and the perfratio engine (#30). `./ssgberk` still measures only the `datarate` test type. [rest of #59's sentence about `catalog-algorithms` and tools-dataset#1 unchanged]
+
+keeping this PR's "Catalog source (spec 012)" section above it and #59's other README edits. There is one semantic dependency, not a conflict: `RUNNABLE_TEST_TYPES` (`toolset/utils/catalog_source.py`) is a constant here; after #59 lands it should be derived from `toolset/utils/test_type_registry.py` (`execution == "runner"` types the toolset runs end to end) so the two lists cannot drift. A merged tree with the README resolved as above was run through the full test suite (see the PR description).
 
 ## Status and blockers
 

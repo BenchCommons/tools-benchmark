@@ -11,6 +11,7 @@ locked commit is reported, not replaced.
 """
 import json
 import os
+import re
 import subprocess
 
 from toolset.utils.jsonschema_lite import validate
@@ -40,6 +41,11 @@ BUILTIN_MANIFESTS = {
     },
 }
 
+# Complete-string checks (re.fullmatch). The schema patterns use `$`, which Python
+# lets match before a trailing newline, so the lock is also checked with these.
+COMMIT_RE = re.compile(r'[0-9a-f]{40}')
+REPOSITORY_RE = re.compile(r'https://github\.com/BenchCommons/([A-Za-z0-9][A-Za-z0-9._-]*)')
+
 # `lock` values of the results.json catalog object (spec 012 R-8).
 LOCKED, DIRTY, UNLOCKED = 'locked', 'dirty', 'unlocked'
 
@@ -65,6 +71,12 @@ def validate_lock(doc):
     seen = set()
     for n, entry in enumerate(doc['catalogs']):
         label = f"/catalogs/{n} ({entry['id']})"
+        if not COMMIT_RE.fullmatch(entry['commit']):
+            problems.append(f'{label}: commit must be 40 lowercase hex characters, nothing else')
+        repo = REPOSITORY_RE.fullmatch(entry['repository'])
+        if not repo or repo.group(1).endswith('.git') or repo.group(1) in ('.', '..'):
+            problems.append(f'{label}: repository must be https://github.com/BenchCommons/<name> '
+                            'with a plain name (no .git suffix, no trailing characters)')
         if entry['id'] in seen:
             problems.append(f"{label}: duplicate catalog id {entry['id']!r}")
         seen.add(entry['id'])
@@ -244,17 +256,31 @@ def load_manifest(root, catalog_id=None):
     return manifest, source
 
 
-def check_index(root, manifest, timeout=300):
-    """Diagnostic when the catalog index is stale or missing, else None.
+def check_index(root, manifest):
+    """Diagnostic when the catalog index file is missing, else None.
 
-    Runs the manifest's `index.check` in the catalog root. That command is
-    catalog code (spec 010 R-20): it runs only on the selected checkout, which
-    for locked catalogs is a pinned commit. `true` and an absent command skip it.
+    Static only: nothing from the catalog is executed here. The toolset
+    container has the Docker socket, so the catalog's own `index.check` command
+    never runs in this process; `run_index_check` runs it, and only inside the
+    isolated container that `./ssgberk` starts for it (spec 012 R-6).
     """
     index = manifest['index']
     if not os.path.isfile(os.path.join(root, index['file'])):
         return f"stale index: {index['file']} not found in {root}"
-    command = index.get('check')
+    return None
+
+
+def run_index_check(root, manifest, timeout=300):
+    """Run the manifest's `index.check` command in `root`; diagnostic or None.
+
+    CATALOG CODE RUNS HERE (spec 010 R-20). Call it only from
+    `tools/index_check.py` inside the isolated container (no network, no Docker
+    socket, no credentials, read-only catalog). `true` and an absent command skip it.
+    """
+    problem = check_index(root, manifest)
+    if problem:
+        return problem
+    command = manifest['index'].get('check')
     if not command or command == 'true':
         return None
     try:
@@ -308,7 +334,8 @@ def preflight(root, catalog_id=None, lock_path=None, skip_index=False):
     """Refuse a catalog the toolset must not run; return its `catalog` object.
 
     An explicit `catalog_id` must be locked and runnable. Any directory must
-    have a supported manifest and a current index (unless `skip_index`).
+    have a supported manifest and an index file (unless `skip_index`). The
+    catalog's own `index.check` command is not run here (see `run_index_check`).
     """
     if not os.path.isdir(root):
         raise CatalogError(f'catalog directory {root} does not exist')
@@ -325,21 +352,31 @@ def preflight(root, catalog_id=None, lock_path=None, skip_index=False):
 def merge_provenance(items):
     """The single `catalog` object for results merged from several runs.
 
-    Results of the same catalog must come from the same source commit
-    (spec 012 R-9): a conflicting commit raises CatalogError. Inputs without a
-    `catalog` object are legacy and ignored. The merged `lock` is the weakest
-    one (`unlocked` over `dirty` over `locked`).
+    Results of the same catalog must come from the same, known source commit
+    (spec 012 R-9); anything else raises CatalogError: a different commit, a
+    commit that is missing or malformed (unknown source identity never counts as
+    equal), a different catalog, or a mix of inputs with and without `catalog`.
+    Inputs that all lack `catalog` (results from before spec 012) merge as before.
+    The merged `lock` is the weakest one (`unlocked` over `dirty` over `locked`).
     """
     found = [c for c in items if isinstance(c, dict)]
     if not found:
         return None
+    if len(found) != len(items):
+        raise CatalogError('cannot merge results with and without catalog provenance: '
+                           'the source of the ones without it is unknown')
+    for c in found:
+        commit = c.get('commit')
+        if not (isinstance(commit, str) and COMMIT_RE.fullmatch(commit)):
+            raise CatalogError(f"cannot merge results of catalog {c.get('name')!r}: its source "
+                               f'commit is unknown ({commit!r}), so it cannot be shown to match')
     by_name = {}
     for c in found:
         by_name.setdefault(c.get('name'), []).append(c)
     if len(by_name) > 1:
         raise CatalogError('cannot merge results of different catalogs: '
                            + ', '.join(sorted(map(str, by_name))))
-    commits = sorted({str(c.get('commit')) for c in found})
+    commits = sorted({c['commit'] for c in found})
     if len(commits) > 1:
         raise CatalogError(f"cannot merge results of catalog {found[0].get('name')!r} from "
                            f"different source commits: {', '.join(commits)}")

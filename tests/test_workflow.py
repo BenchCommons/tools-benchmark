@@ -97,3 +97,30 @@ def test_checkout_action_pins_verifies_and_keeps_no_credentials():
     assert "catalog_lock.py verify" in verify and "rev-parse HEAD" in verify
     # the id reaches the shell only through env:
     assert all("${{ inputs.id }}" not in str(s.get("run", "")) for s in steps)
+
+
+def _checkout_steps():
+    docs = [(path.name, yaml.safe_load(path.read_text())) for path in WORKFLOWS.glob("*.yml")]
+    for name, doc in docs:
+        for job, body in doc["jobs"].items():
+            for step in body.get("steps", []):
+                if str(step.get("uses", "")).startswith("actions/checkout@"):
+                    yield f"{name}:{job}", step
+    for step in yaml.safe_load(ACTION.read_text())["runs"]["steps"]:
+        if str(step.get("uses", "")).startswith("actions/checkout@"):
+            yield "checkout-catalog", step
+
+
+def test_no_checkout_persists_credentials():
+    # the tool checkout is mounted into the toolset container, and catalog code runs
+    # next to it: a token left in .git/config would be readable by that code
+    seen = list(_checkout_steps())
+    assert len(seen) >= 8
+    for where, step in seen:
+        assert step.get("with", {}).get("persist-credentials") is False, where
+
+
+def test_workflows_never_hand_the_token_to_catalog_steps():
+    for path in list(WORKFLOWS.glob("*.yml")) + [ACTION]:
+        text = path.read_text()
+        assert "secrets.GITHUB_TOKEN" not in text and "github.token" not in text, path.name

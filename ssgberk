@@ -103,6 +103,7 @@ SCRIPT_ROOT="$(dirname "$SCRIPT_PATH")"
 CATALOG_DIR=""
 CATALOG_ID=""
 CATALOG_MODE=ro
+INDEX_CHECK=1
 ARGS=()
 NEED_CATALOG=1
 while [ $# -gt 0 ]; do
@@ -118,6 +119,7 @@ while [ $# -gt 0 ]; do
       case "${2-}" in ""|-*) echo "ssgberk: --catalog needs an id" >&2; exit 1 ;; esac
       CATALOG_ID="$2"; ARGS+=("$1" "$2"); shift 2 ;;
     --catalog=*) CATALOG_ID="${1#*=}"; ARGS+=("$1"); shift ;;
+    --no-index-check) INDEX_CHECK=0; ARGS+=("$1"); shift ;;
     # these never read the catalog, so they must not need git, python3 or the network
     -h|--help|--clean) NEED_CATALOG=0; ARGS+=("$1"); shift ;;
     # --new scaffolds a generator inside the catalog, so it needs a writable mount
@@ -157,4 +159,23 @@ docker build -t ssgberk/toolset - < "${SCRIPT_ROOT}/Dockerfile"
 SSGBERK_HOST_CPU="$( (sysctl -n machdep.cpu.brand_string 2>/dev/null || lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p') | head -1)"
 SSGBERK_HOST_OS="$(uname -srm)"
 export SSGBERK_HOST_CPU SSGBERK_HOST_OS
+# The catalog's index.check command is catalog code. It runs here, in a throwaway
+# container with no network, no Docker socket, no credentials, a read-only root
+# file system and only the files it needs, never in the toolset container (which
+# has the Docker socket). Fail closed: any failure stops the run (spec 012 R-6).
+if [ "$NEED_CATALOG" = 1 ] && [ "$INDEX_CHECK" = 1 ]; then
+  CHECK_ARGS=(/catalog)
+  [ -z "$CATALOG_ID" ] || CHECK_ARGS+=(--catalog "$CATALOG_ID")
+  docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --tmpfs /tmp --pids-limit 256 --memory 1g --cpus 2 \
+    --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "${SCRIPT_ROOT}/toolset:/FrameworkBenchmarks/toolset:ro" \
+    -v "${SCRIPT_ROOT}/tools:/FrameworkBenchmarks/tools:ro" \
+    -v "${SCRIPT_ROOT}/schema:/FrameworkBenchmarks/schema:ro" \
+    -v "${SCRIPT_ROOT}/catalogs.lock.json:/FrameworkBenchmarks/catalogs.lock.json:ro" \
+    -v "${CATALOG_DIR}:/catalog:ro" \
+    --entrypoint python3 ssgberk/toolset /FrameworkBenchmarks/tools/index_check.py "${CHECK_ARGS[@]}" \
+    || { echo "ssgberk: the catalog index check failed (--no-index-check skips it)" >&2; exit 1; }
+fi
+
 exec docker run -i ${USE_TTY} -e SSGBERK_HOST_CPU -e SSGBERK_HOST_OS --rm --network ssgberk -v /var/run/docker.sock:/var/run/docker.sock -v "${SCRIPT_ROOT}":/FrameworkBenchmarks "${CATALOG_MOUNT[@]}" ssgberk/toolset "${ARGS[@]}"
