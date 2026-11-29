@@ -23,18 +23,18 @@
 
 > Not there yet: per-catalog suites, load generation for `http`, a `catalog.json` in `catalog-ssg` (BT keeps a built-in `ssg` manifest meanwhile), and the perfratio engine (#30). `./ssgberk` still measures only the `datarate` test type. [rest of #59's sentence about `catalog-algorithms` and tools-dataset#1 unchanged]
 
-keeping this PR's "Catalog source (spec 012)" section above it and #59's other README edits. There is one semantic dependency, not a conflict: `RUNNABLE_TEST_TYPES` (`toolset/utils/catalog_source.py`) is a constant here; after #59 lands it should be derived from `toolset/utils/test_type_registry.py` (`execution == "runner"` types the toolset runs end to end) so the two lists cannot drift. A second dependency: #59 adds the CI job `catalog-http-e2e` with an `actions/checkout@v4` step that has no `persist-credentials: false`, and `tests/test_workflow.py::test_no_checkout_persists_credentials` (this PR) fails on a tree that has both PRs until that step gets `with: persist-credentials: false`. This PR does not contain that change and does not claim it: #59 stays a separate PR and its checkout is still unfixed on its own branch.
+keeping this PR's "Catalog source (spec 012)" section above it and #59's other README edits. There is one semantic dependency, not a conflict: `RUNNABLE_TEST_TYPES` (`toolset/utils/catalog_source.py`) is a constant here; after #59 lands it should be derived from `toolset/utils/test_type_registry.py` (`execution == "runner"` types the toolset runs end to end) so the two lists cannot drift. Second point, resolved on #59's side: #59's `catalog-http-e2e` checkout now has `persist-credentials: false` (#59 commit `6a33c19`, with its own stdlib test `tests/test_ci_http_job.py`), so the workflow guard of this PR, `tests/test_workflow.py::test_no_checkout_persists_credentials`, passes on a tree that has both PRs. This PR contains none of #59's changes; #59 is a separate branch and was not edited from here.
 
 Counts, kept apart because they measure different trees (`pytest -q`, Python 3.12):
 
 | Tree | Result | Where |
 |---|---|---|
-| This PR head `703a6b6` | 651 passed, 5 skipped | local, and the hosted `toolset` job (identical) |
-| This PR head before PyYAML was pinned (`9e561ed`) | 625 passed, 6 skipped | hosted `toolset` job: `tests/test_workflow.py` was skipped as a whole because `requirements-dev.txt` had no PyYAML |
-| Experiment: this head merged with #59 `aa6df27` (`git merge-tree`, README conflict resolved by hand as above, nothing else changed) | 744 passed, 10 skipped, 1 failed (`test_no_checkout_persists_credentials`, #59's job) | local, not a PR |
-| Same experiment plus `persist-credentials: false` added to #59's job in the scratch tree only | 745 passed, 10 skipped | local, not a PR |
+| This PR, code at `703a6b6` (later commits change docs, tests and `merge_provenance` only) | 651 passed, 5 skipped | local, and the hosted `toolset` job (identical) |
+| This PR before PyYAML was pinned (`9e561ed`) | 625 passed, 6 skipped | hosted `toolset` job: `tests/test_workflow.py` was skipped as a whole because `requirements-dev.txt` had no PyYAML |
+| This PR head `fde61e8` | 664 passed, 5 skipped | local |
+| Scratch experiment, not a PR: `fde61e8` merged with #59 `6a33c19` by `git merge-tree`, the one `README.md` conflict resolved by hand as described above, nothing else changed | 760 passed, 10 skipped, 0 failed | local |
 
-The experiment trees are throwaway copies; neither PR was changed for the other.
+The experiment tree is a throwaway copy. The README resolution is a manual edit that exists only there; whichever PR merges second must redo it as written above.
 
 ## Status and blockers
 
