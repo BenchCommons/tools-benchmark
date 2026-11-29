@@ -36,16 +36,18 @@ def _fetch_from(vector):
 def docker(monkeypatch):
     """Mocked docker: records every command; `state` steers the outcome."""
     state = SimpleNamespace(calls=[], build_rc=0, run_rc=0, timeout_on=None, port_open=True,
-                            fail_on=None)
+                            fail_on=None, image_present=True)
 
     def fake(cmd, **kw):
         state.calls.append(cmd)
         if cmd[0] != "docker":
             raise AssertionError(cmd)
-        if cmd[1] == state.timeout_on:
+        if cmd[1] == state.timeout_on or " ".join(cmd[1:3]) == state.timeout_on:
             raise subprocess.TimeoutExpired(cmd, kw["timeout"])
         rc = {"build": state.build_rc, "run": state.run_rc}.get(cmd[1], 0)
-        op = " ".join(cmd[1:3]) if cmd[1] == "network" else cmd[1]
+        op = " ".join(cmd[1:3]) if cmd[1] in ("network", "image") else cmd[1]
+        if op == "image inspect" and not state.image_present:
+            rc = 1
         if op == state.fail_on:
             rc = 1
         return SimpleNamespace(returncode=rc, stdout="", stderr="")
@@ -64,12 +66,13 @@ def _drive(tmp_path, *extra, fetch=None, endpoint="json", variant="default"):
 
 
 def _kinds(state):
-    """`build`, `network create`, `run`, `create`, `network connect`, `start`, `kill`, `network rm`."""
-    return [" ".join(c[1:3]) if c[1] == "network" else c[1] for c in state.calls]
+    """`build`, `image inspect`, `network create`, `run`, `create`, `network connect`, `start`,
+    `rm`, `network rm` (`pull` when the forwarder image is missing)."""
+    return [" ".join(c[1:3]) if c[1] in ("network", "image") else c[1] for c in state.calls]
 
 
-FULL = ["build", "network create", "run", "create", "network connect", "start",
-        "kill", "kill", "network rm"]
+FULL = ["build", "image inspect", "network create", "run", "create", "network connect", "start",
+        "rm", "rm", "network rm"]
 
 
 def test_verified_cell(docker, tmp_path):
@@ -92,7 +95,7 @@ def test_containers_are_named_published_through_the_forwarder_and_killed_by_name
     assert "-p" not in run and "--publish" not in run
     published = create[create.index("-p") + 1]
     assert published.startswith("127.0.0.1:") and published.endswith(":8080")
-    assert ["docker", "kill", name] in docker.calls and ["docker", "kill", forwarder] in docker.calls
+    assert ["docker", "rm", "-f", name] in docker.calls and ["docker", "rm", "-f", forwarder] in docker.calls
     network = run[run.index("--network") + 1]
     assert ["docker", "network", "rm", network] in docker.calls
 
@@ -100,7 +103,7 @@ def test_containers_are_named_published_through_the_forwarder_and_killed_by_name
 def test_containers_are_killed_before_the_network_is_removed(docker, tmp_path):
     _drive(tmp_path)
     kinds = _kinds(docker)
-    assert kinds.index("network rm") > max(i for i, k in enumerate(kinds) if k == "kill")
+    assert kinds.index("network rm") > max(i for i, k in enumerate(kinds) if k == "rm")
 
 
 def test_the_service_runs_with_the_isolation_policy(docker, tmp_path):
@@ -169,20 +172,68 @@ def test_run_failure_kills(docker, tmp_path):
     docker.run_rc = 125
     rc, doc, _ = _drive(tmp_path)
     assert rc == 1 and "docker run failed" in doc["reason"]
-    assert _kinds(docker) == ["build", "network create", "run", "kill", "network rm"]
+    assert _kinds(docker) == ["build", "image inspect", "network create", "run", "rm", "network rm"]
 
 
 @pytest.mark.parametrize("step,kinds", [
-    ("network create", ["build", "network create", "network rm"]),
-    ("create", ["build", "network create", "run", "create", "kill", "kill", "network rm"]),
-    ("start", ["build", "network create", "run", "create", "network connect", "start",
-               "kill", "kill", "network rm"]),
+    ("network create", ["build", "image inspect", "network create", "network rm"]),
+    ("create", ["build", "image inspect", "network create", "run", "create", "rm", "rm",
+                "network rm"]),
+    ("network connect", ["build", "image inspect", "network create", "run", "create",
+                         "network connect", "rm", "rm", "network rm"]),
+    ("start", ["build", "image inspect", "network create", "run", "create", "network connect",
+               "start", "rm", "rm", "network rm"]),
+    ("pull", ["build", "image inspect", "pull"]),
 ])
 def test_a_failing_docker_step_fails_the_cell_and_cleans_up(docker, tmp_path, step, kinds):
     docker.fail_on = step
+    docker.image_present = step != "pull"
     rc, doc, raw = _drive(tmp_path)
     assert rc == 1 and doc["status"] == "failed" and raw.startswith("BENCH_VERIFY_FAIL endpoint=json ")
     assert _kinds(docker) == kinds
+
+
+def test_the_forwarder_image_is_pulled_before_anything_starts(docker, tmp_path):
+    docker.image_present = False
+    rc, _, _ = _drive(tmp_path)
+    kinds = _kinds(docker)
+    assert rc == 0 and kinds.index("pull") < kinds.index("network create") < kinds.index("run")
+    pull = next(c for c in docker.calls if c[1] == "pull")
+    assert pull[-1] == "python:3.12.11-slim-bookworm"
+
+
+@pytest.mark.parametrize("step,message", [
+    ("create", "timeout: docker create exceeded 60 s"),
+    ("network create", "timeout: docker network create exceeded 60 s"),
+    ("start", "timeout: docker start exceeded 60 s"),
+])
+def test_a_docker_step_timeout_names_the_command_and_cleans_up(docker, tmp_path, step, message):
+    docker.timeout_on = step
+    rc, doc, _ = _drive(tmp_path)
+    assert rc == 1 and doc["reason"] == message
+    assert _kinds(docker)[-1] == "network rm"
+
+
+def test_sigterm_during_the_wait_still_removes_everything(docker, tmp_path, monkeypatch):
+    import signal
+
+    def term(url, accept, fetch, timeout, **k):
+        signal.raise_signal(signal.SIGTERM)  # what CI cancel or `timeout` sends
+        raise AssertionError("the handler must interrupt the wait")
+    monkeypatch.setattr(run_http, "wait_until_serving", term)
+    with pytest.raises(run_http._Terminated):
+        _drive(tmp_path)
+    assert _kinds(docker)[-3:] == ["rm", "rm", "network rm"]
+    assert signal.getsignal(signal.SIGTERM) is not run_http.signal.SIG_IGN
+
+
+def test_ctrl_c_during_the_wait_still_removes_everything(docker, tmp_path, monkeypatch):
+    def interrupt(url, accept, fetch, timeout, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(run_http, "wait_until_serving", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _drive(tmp_path)
+    assert _kinds(docker)[-3:] == ["rm", "rm", "network rm"]
 
 
 def test_invalid_limits_exit_before_docker(docker, tmp_path):
@@ -396,3 +447,81 @@ def test_e2e_the_probe_detects_every_omission_on_an_unisolated_container(tmp_pat
                 break
         out = subprocess.run(trimmed + tail, capture_output=True, text=True)
         assert expected in json.loads(out.stdout), (flags, out.stdout, out.stderr)
+
+
+
+@e2e
+def test_e2e_the_service_cannot_reach_a_host_listener_or_the_bridge(tmp_path):
+    """Regression of the review of PR #69: on an internal network the bridge's host-side
+    address used to reach anything the host (or Docker VM) listens on at 0.0.0.0."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import http_runtime
+    run_id = os.urandom(6).hex()
+    net, svc, host = f"bench-http-net-t{run_id}", f"bench-http-t{run_id}", f"bench-http-t{run_id}-host"
+    port = "19999"
+    image = "python:3.12.11-slim-bookworm"
+    try:
+        assert subprocess.run(["docker", "run", "-d", "--rm", "--name", host, "--network", "host",
+                               image, "python3", "-m", "http.server", port, "--bind", "0.0.0.0"],
+                              capture_output=True).returncode == 0
+        assert subprocess.run(http_runtime.network_create_args(net), capture_output=True).returncode == 0
+        args = http_runtime.service_args(svc, image, net, http_runtime.Limits())
+        args = args[:-1] + [image, "sleep", "60"]
+        assert subprocess.run(args, capture_output=True).returncode == 0
+        probe = (
+            "import socket,ipaddress,json\n"
+            "me=socket.gethostbyname(socket.gethostname())\n"
+            "net=ipaddress.ip_network(me+'/16',strict=False)\n"
+            "targets=[str(net.network_address+1),str(net.network_address+2),'172.17.0.1',"
+            "'192.168.65.254','169.254.169.254']\n"
+            "out={}\n"
+            "for ip in targets:\n"
+            "    if ip==me: continue\n"
+            "    try:\n"
+            "        socket.create_connection((ip," + port + "),timeout=2).close(); out[ip]='open'\n"
+            "    except OSError as e: out[ip]=e.errno\n"
+            "print(json.dumps(out))\n")
+        done = subprocess.run(["docker", "exec", svc, "python3", "-c", probe], capture_output=True, text=True)
+        reached = {ip: v for ip, v in json.loads(done.stdout).items() if v == "open"}
+        assert reached == {}, reached
+    finally:
+        subprocess.run(["docker", "rm", "-f", svc, host], capture_output=True)
+        subprocess.run(["docker", "network", "rm", net], capture_output=True)
+    assert _left_over() == []
+
+
+@e2e
+def test_e2e_a_created_but_never_started_container_is_removed():
+    sys.path.insert(0, str(ROOT / "tools"))
+    import docker_util
+    name = f"bench-http-t{os.urandom(6).hex()}-fwd"
+    assert subprocess.run(["docker", "create", "--rm", "--name", name, "python:3.12.11-slim-bookworm",
+                           "true"], capture_output=True).returncode == 0
+    docker_util.remove_container(name)
+    assert _left_over() == []
+
+
+@e2e
+def test_e2e_sigterm_leaves_no_container_or_network(tmp_path):
+    import signal
+    import time
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "tools" / "run_http.py"), str(CATALOG), IMPL, "--endpoint", "json",
+         "--variant", "bad-port", "--start-timeout", "60", "--out", str(tmp_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(240):  # wait until the forwarder exists, i.e. everything is up
+            ps = subprocess.run(["docker", "ps", "-q", "--filter", "name=bench-http-.*-fwd"],
+                                capture_output=True, text=True)
+            if ps.stdout.strip():
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError("the containers never started")
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=90) == 128 + signal.SIGTERM
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+    assert _left_over() == []

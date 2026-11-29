@@ -70,3 +70,18 @@ def test_remove_network_survives_a_timeout(monkeypatch, capsys):
     monkeypatch.setattr(docker_util.subprocess, "run", boom)
     monkeypatch.setattr("time.sleep", lambda s: None)
     assert docker_util.remove_network("n", attempts=2) is False
+
+
+def test_remove_container_uses_rm_force_so_a_created_container_goes_too(monkeypatch):
+    calls = []
+    monkeypatch.setattr(docker_util.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    docker_util.remove_container("bench-http-x-fwd")
+    assert calls == [["docker", "rm", "-f", "bench-http-x-fwd"]]
+
+
+def test_remove_container_swallows_timeouts(monkeypatch, capsys):
+    def boom(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 30)
+    monkeypatch.setattr(docker_util.subprocess, "run", boom)
+    docker_util.remove_container("x")
+    assert "could not remove container x" in capsys.readouterr().err

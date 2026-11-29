@@ -6,7 +6,8 @@ to run them, so tests can assert the policy without Docker.
 Two containers per cell:
 
 * the **service**, the catalog's image, which is untrusted code. It sits alone on
-  an internal Docker network (no route out, no DNS out), publishes nothing,
+  an internal Docker network (no route out, no DNS out, no host-side bridge
+  address), publishes nothing,
   drops every capability, cannot gain privileges, has a read-only root file
   system with small tmpfs mounts and memory, CPU and pid limits;
 * the **forwarder**, `tools/http_forward.py` in a stock Python image, which is BT's
@@ -15,7 +16,8 @@ Two containers per cell:
   forwards one port to the service and nothing else, and gets the same hardening.
 
 Only the host verifier can open the published port, and the service cannot start
-a connection to anything but the forwarder's side of the internal network.
+a connection to anything but the forwarder's side of the internal network (the
+bridge has no host-side address, so host services are not reachable either).
 """
 import math
 import os
@@ -33,8 +35,9 @@ DEFAULT_PIDS = 512
 # What the service gets to write to: nothing on the root file system, a bounded
 # tmpfs on the places servers usually need. `exec` is allowed because runtimes
 # with a JIT (Node, JVM) map executable memory from /tmp; `nosuid` stays.
-SERVICE_TMPFS = ('/tmp:rw,nosuid,nodev,size=64m', '/var/tmp:rw,nosuid,nodev,size=64m',
-                 '/run:rw,nosuid,nodev,size=16m')
+# Docker's --tmpfs is noexec unless `exec` is given, so it is given here explicitly.
+SERVICE_TMPFS = ('/tmp:rw,exec,nosuid,nodev,size=64m', '/var/tmp:rw,exec,nosuid,nodev,size=64m',
+                 '/run:rw,noexec,nosuid,nodev,size=16m')
 FORWARDER_TMPFS = ('/tmp:rw,noexec,nosuid,nodev,size=8m',)
 FORWARDER_MEMORY = '64m'
 FORWARDER_CPUS = 0.5
@@ -68,8 +71,16 @@ def hardening(memory, cpus, pids, tmpfs):
 
 
 def network_create_args(network):
-    """An internal network: Docker gives it no gateway, so nothing on it reaches out."""
-    return ['docker', 'network', 'create', '--internal', network]
+    """An internal bridge network whose bridge has no host-side IPv4 address.
+
+    `--internal` removes the route out, but on Linux the bridge still has the
+    network's gateway address in the host's namespace, so anything the host
+    listens on at 0.0.0.0 would be reachable at that address. `inhibit_ipv4`
+    gives the bridge no address: containers on the network reach each other
+    and nothing else. IPv6 is not enabled on it.
+    """
+    return ['docker', 'network', 'create', '--internal',
+            '-o', 'com.docker.network.bridge.inhibit_ipv4=true', network]
 
 
 def service_args(name, image, network, limits):
@@ -95,3 +106,12 @@ def network_connect_args(network, container):
 
 def start_args(container):
     return ['docker', 'start', container]
+
+
+def pull_args(image):
+    """Make sure the forwarder image is present before anything is started."""
+    return ['docker', 'pull', '-q', image]
+
+
+def image_present_args(image):
+    return ['docker', 'image', 'inspect', '--format', '{{.Id}}', image]

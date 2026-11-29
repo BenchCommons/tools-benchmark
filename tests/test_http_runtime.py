@@ -74,6 +74,13 @@ def test_service_tmpfs_is_bounded_and_nosuid():
         assert any(o.startswith("size=") for o in options)
 
 
+def test_service_tmp_allows_exec_explicitly_because_docker_defaults_to_noexec():
+    # spec 013 R-6: JIT runtimes need executable memory from /tmp; Docker's --tmpfs is noexec
+    mounts = dict(m.split(":", 1) for m in _all(SERVICE, "--tmpfs"))
+    assert "exec" in mounts["/tmp"].split(",") and "exec" in mounts["/var/tmp"].split(",")
+    assert "noexec" in mounts["/run"].split(",")
+
+
 def test_service_has_memory_swap_cpu_and_pid_limits():
     assert _opt(SERVICE, "--memory") == "512m"
     assert _opt(SERVICE, "--memory-swap") == "512m"  # no swap on top of the limit
@@ -81,9 +88,16 @@ def test_service_has_memory_swap_cpu_and_pid_limits():
     assert _opt(SERVICE, "--pids-limit") == "200"
 
 
-def test_network_is_internal():
+def test_network_is_internal_and_its_bridge_has_no_host_address():
     cmd = rt.network_create_args("n")
-    assert cmd == ["docker", "network", "create", "--internal", "n"]
+    assert cmd == ["docker", "network", "create", "--internal",
+                   "-o", "com.docker.network.bridge.inhibit_ipv4=true", "n"]
+    assert "--ipv6" not in cmd
+
+
+def test_pull_and_inspect_commands():
+    assert rt.pull_args("python:3.12") == ["docker", "pull", "-q", "python:3.12"]
+    assert rt.image_present_args("python:3.12")[:3] == ["docker", "image", "inspect"]
 
 
 # --- the forwarder: BT's code, the only way in ---

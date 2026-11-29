@@ -16,6 +16,15 @@ def kill_container(name):
         print(f'could not kill container {name}', file=sys.stderr)
 
 
+def remove_container(name):
+    """Kill and remove a container in any state, including created but never started
+    (`docker kill` refuses those and `--rm` never fires for them)."""
+    try:
+        subprocess.run(['docker', 'rm', '-f', name], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        print(f'could not remove container {name}', file=sys.stderr)
+
+
 def free_port():
     """A TCP port the OS reports as free on 127.0.0.1 right now."""
     with socket.socket() as s:

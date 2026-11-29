@@ -30,7 +30,8 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import time  # noqa: E402
-from docker_util import free_port, kill_container, remove_network  # noqa: E402
+from docker_util import free_port, remove_container, remove_network  # noqa: E402
+import signal  # noqa: E402
 import http_runtime  # noqa: E402
 from toolset.benchmark.test_types import http_type  # noqa: E402
 
@@ -170,24 +171,37 @@ def run_container(args, impl, framework, test, fetch):
     created = []  # what exists and must be cleaned up: 'network', 'service', 'forwarder'
 
     def docker(cmd, timeout=60, what=None):
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        what = what or f'docker {cmd[1]}'
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise _Step(f'timeout: {what} exceeded {timeout:g} s') from None
         if done.returncode:
-            raise _Step(f'{what or cmd[1]} failed (exit {done.returncode})'
+            raise _Step(f'{what} failed (exit {done.returncode})'
                         + (f': {done.stderr.strip().splitlines()[-1]}' if done.stderr.strip() else ''))
 
+    def terminated(signum, frame):
+        # SIGTERM (CI cancel, `timeout`, docker stop of a wrapper) must still clean up
+        raise _Terminated(signum)
+
+    previous = signal.signal(signal.SIGTERM, terminated)
     try:
         build = subprocess.run(['docker', 'build', '-q', '-t', image, '-f', dockerfile, impl],
                                stdout=subprocess.DEVNULL, timeout=args.build_timeout)
         if build.returncode:
             return http_type.Outcome(http_type.FAILED, f'build failed (exit {build.returncode})'), None
+        # the forwarder image is BT's, not the catalog's: have it before anything runs
+        present = subprocess.run(http_runtime.image_present_args(args.forwarder_image),
+                                 capture_output=True, text=True, timeout=60)
+        if present.returncode:
+            docker(http_runtime.pull_args(args.forwarder_image), timeout=600, what='docker pull')
         created.append('network')
         docker(http_runtime.network_create_args(network), what='docker network create')
         created.append('service')
         docker(http_runtime.service_args(name, image, network, limits), what='docker run')
         created.append('forwarder')
-        # pulling the forwarder image the first time can be slow
         docker(http_runtime.forwarder_create_args(forwarder, host_port, port, args.forwarder_image),
-               timeout=600, what='docker create')
+               what='docker create')
         docker(http_runtime.network_connect_args(network, forwarder), what='docker network connect')
         docker(http_runtime.start_args(forwarder), what='docker start')
         route = test[http_type.ENDPOINTS[args.endpoint].url_key]
@@ -198,15 +212,27 @@ def run_container(args, impl, framework, test, fetch):
     except _Step as e:
         return http_type.Outcome(http_type.FAILED, str(e)), None
     except subprocess.TimeoutExpired as e:
+        # the build (and the image check) keep spec 011's message: `timeout: build exceeded N s`
         return http_type.Outcome(http_type.FAILED, f'timeout: {e.cmd[1]} exceeded {e.timeout:g} s'), None
     finally:
-        # always: both containers, then the network (it cannot go while a container is on it)
-        if 'service' in created:
-            kill_container(name)
-        if 'forwarder' in created:
-            kill_container(forwarder)
-        if 'network' in created:
-            remove_network(network)
+        # always, also on SIGTERM and Ctrl-C: ignore further signals while cleaning up,
+        # remove both containers in any state, then the network
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        old_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            if 'service' in created:
+                remove_container(name)
+            if 'forwarder' in created:
+                remove_container(forwarder)
+            if 'network' in created:
+                remove_network(network)
+        finally:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, previous)
+
+
+class _Terminated(BaseException):
+    """SIGTERM arrived during run_container; raised so that `finally` cleans up."""
 
 
 class _Step(Exception):
@@ -214,4 +240,7 @@ class _Step(Exception):
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except _Terminated as e:
+        sys.exit(128 + e.args[0])

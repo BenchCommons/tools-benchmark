@@ -11,7 +11,7 @@ Spec: [spec.md](spec.md). Issue #62.
 
 ## Decisions
 
-1. **Untrusted code never has a route out; BT's forwarder does.** The forwarder is on the default bridge, so it could in principle open connections. It runs only a 60-line script that connects to one fixed target, is hardened like the service, and has no secrets. The service cannot use it as a pivot: the forwarder only forwards its published port to the service itself.
+1. **Untrusted code never has a route out, and the bridge has no host address; BT's forwarder does have a route out.** The forwarder is on the default bridge, so it could in principle open connections. It runs only a 60-line script that connects to one fixed target, is hardened like the service, and has no secrets. The service cannot use it as a pivot: the forwarder only forwards its published port to the service itself.
 2. **One policy, no per-catalog switches.** An implementation that cannot run under the policy fails with its reason. Widening the policy is a change to the spec.
 3. **`exec` stays allowed on `/tmp`** (spec R-6); everything else on the root is read-only.
 4. **Probe in the fixture, not in the driver.** The driver cannot see inside the container; a fixture that tests its own surroundings proves the policy was applied, and its `--probe` mode gives a negative control.
@@ -24,5 +24,6 @@ Spec: [spec.md](spec.md). Issue #62.
 
 ## Status and blockers
 
+- Review of PR #69 (independent, read-only, with Docker) found: the bridge's host-side address let the service reach host listeners (fixed with `inhibit_ipv4`, regression test fails without it); `/tmp` was `noexec` despite the spec (fixed, checked for real); `SIGTERM` leaked both containers and the network, and a created-but-not-started forwarder was not removed (fixed: signal handler, `docker rm -f`); unclear timeout messages (fixed); the forwarder image could download for 10 min while the service ran (pulled first now). Accepted and documented: other bridge containers can reach the forwarder's port (inbound only), the forwarder has no connection cap (a hostile service can only fail its own cell).
 - Done: R-1 to R-9. Verified with Docker 29.9.3 (Docker Desktop, linux/aarch64): the probe is `verified` under the policy, the plain control fails every check, and removing any single option makes that check fail; default, wrong, probe and bad-port variants leave no container or network.
 - Not verified here: Linux x86_64 with the host Docker engine (CI job `catalog-http-e2e` does it), rootless Docker, and a catalog image that needs a writable root.
