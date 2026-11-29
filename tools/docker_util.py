@@ -21,3 +21,23 @@ def free_port():
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
         return s.getsockname()[1]
+
+
+def remove_network(name, attempts=10, delay=1.0):
+    """Remove a network once its containers are gone; True when it no longer exists.
+
+    `docker kill` returns before `--rm` has finished removing the container, so the
+    first attempts can fail with "active endpoints".
+    """
+    import time
+    for _ in range(attempts):
+        try:
+            done = subprocess.run(['docker', 'network', 'rm', name], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            done = None
+        if done is not None and (done.returncode == 0 or b'No such network' in (done.stderr or b'')
+                                 or b'not found' in (done.stderr or b'')):
+            return True
+        time.sleep(delay)
+    print(f'could not remove network {name}', file=sys.stderr)
+    return False
