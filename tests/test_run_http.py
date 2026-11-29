@@ -273,10 +273,192 @@ def test_an_image_that_seeds_a_volume_fails_with_an_actionable_reason(docker, tm
     docker.seeded = [("/data", 3), ("/cache", 100)]
     rc, doc, _ = _drive(tmp_path)
     assert rc == 1 and doc["status"] == "failed"
-    assert "image ships files at VOLUME /data (3 entries), /cache (100 or more entries)" in doc["reason"]
+    assert "image ships files at VOLUME /data, /cache; a VOLUME path is an empty bounded tmpfs" in doc["reason"]
     assert "Move them outside the VOLUME path" in doc["reason"]
     kinds = _kinds(docker)
     assert kinds == ["build", "image volumes", "seed-check", "rm"]  # nothing ran, check removed
+
+
+# --- the seed check itself (spec 013 R-10): fail closed on anything but a missing path ---
+
+import io
+import tarfile as _tarfile
+
+_REAL_POPEN = subprocess.Popen  # captured at import, before any test patches it
+
+
+def _tar(*members):
+    """Tar bytes for (name, kind, size) with kind 'dir', 'file' or 'link'; file data is zeros."""
+    buf = io.BytesIO()
+    with _tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, kind, size in members:
+            info = _tarfile.TarInfo(name)
+            if kind == "dir":
+                info.type = _tarfile.DIRTYPE
+                tar.addfile(info)
+            elif kind == "link":
+                info.type, info.linkname = _tarfile.SYMTYPE, "/etc/passwd"
+                tar.addfile(info)
+            else:
+                info.size = size
+                tar.addfile(info, io.BytesIO(b"\0" * size))
+    return buf.getvalue()
+
+
+class _FakeCp:
+    """Stands in for the `docker cp` Popen: `stdout` is what the stream yields."""
+
+    def __init__(self, stdout, returncode=0, stderr=b"", hang=False):
+        self.stdout = stdout if hasattr(stdout, "read") else io.BytesIO(stdout)
+        self._rc, self._err, self._hang = returncode, stderr, hang
+        self.returncode = None
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
+        self._hang = False
+
+    def communicate(self, timeout=None):
+        if self._hang:
+            raise subprocess.TimeoutExpired("docker cp", timeout)
+        self.returncode = -9 if self.killed and self._rc == 0 else self._rc
+        return b"", self._err
+
+
+@pytest.fixture
+def cp(monkeypatch):
+    """Drive seeded_volumes with a fake `docker create` and fake `docker cp` streams."""
+    calls = []
+    streams = {}
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def popen(cmd, **kw):
+        calls.append(cmd)
+        path = cmd[2].split(":", 1)[1]
+        item = streams[path]
+        return item() if callable(item) else item
+    monkeypatch.setattr(run_http.subprocess, "run", run)
+    monkeypatch.setattr(run_http.subprocess, "Popen", popen)
+    return SimpleNamespace(calls=calls, streams=streams)
+
+
+def test_seed_check_counts_a_file_and_stops_at_its_header(cp):
+    cp.streams["/data"] = _FakeCp(_tar(("data", "dir", 0), ("data/a.txt", "file", 5)))
+    assert run_http.seeded_volumes("c", "img", ["/data"]) == [("/data", 1)]
+    assert cp.streams["/data"].killed  # stopped early, no need to read the rest
+
+
+def test_seed_check_a_symlink_counts_as_seeded(cp):
+    cp.streams["/data"] = _FakeCp(_tar(("data", "dir", 0), ("data/l", "link", 0)))
+    assert run_http.seeded_volumes("c", "img", ["/data"]) == [("/data", 1)]
+
+
+def test_seed_check_empty_directories_are_not_seeded(cp):
+    cp.streams["/data"] = _FakeCp(_tar(("data", "dir", 0), ("data/logs", "dir", 0),
+                                       ("data/logs/old", "dir", 0)))
+    cp.streams["/empty"] = _FakeCp(_tar(("empty", "dir", 0)))
+    assert run_http.seeded_volumes("c", "img", ["/data", "/empty"]) == []
+
+
+def test_seed_check_a_missing_path_is_empty(cp):
+    cp.streams["/data"] = _FakeCp(b"", returncode=1,
+                                  stderr=b"Error response from daemon: Could not find the file /data in container c\n")
+    assert run_http.seeded_volumes("c", "img", ["/data"]) == []
+
+
+@pytest.mark.parametrize("stderr", [
+    b"Error response from daemon: No such container: c\n",
+    b"Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n",
+    b"",
+])
+def test_seed_check_any_other_docker_cp_failure_fails_closed(cp, stderr):
+    cp.streams["/data"] = _FakeCp(b"", returncode=1, stderr=stderr)
+    with pytest.raises(run_http._Step, match="docker cp of VOLUME /data for the seed check failed .exit 1."):
+        run_http.seeded_volumes("c", "img", ["/data"])
+
+
+def test_seed_check_a_failure_after_partial_directory_output_fails_closed(cp):
+    # the tar started (directories only) and then the copy broke: not "empty"
+    data = _tar(("data", "dir", 0), ("data/sub", "dir", 0))
+    cp.streams["/data"] = _FakeCp(data[:600], returncode=1, stderr=b"unexpected EOF\n")
+    with pytest.raises(run_http._Step, match="failed .exit 1.: unexpected EOF"):
+        run_http.seeded_volumes("c", "img", ["/data"])
+
+
+@pytest.mark.parametrize("stream", [b"this is not a tar stream" * 50, b"\0" * 100])
+def test_seed_check_a_malformed_tar_with_exit_0_fails_closed(cp, stream):
+    cp.streams["/data"] = _FakeCp(stream)
+    with pytest.raises(run_http._Step, match="returned an unreadable tar"):
+        run_http.seeded_volumes("c", "img", ["/data"])
+
+
+def test_seed_check_a_truncated_tar_with_exit_0_fails_closed(cp):
+    data = _tar(("data", "dir", 0), ("data/sub", "dir", 0))
+    cp.streams["/data"] = _FakeCp(data[:700])  # cut inside a header
+    with pytest.raises(run_http._Step, match="returned an unreadable tar"):
+        run_http.seeded_volumes("c", "img", ["/data"])
+
+
+class _HugeSeed(io.RawIOBase):
+    """A tar stream whose second member claims 4 GiB; reading past its header is an error."""
+
+    def __init__(self):
+        head = io.BytesIO()
+        with _tarfile.open(fileobj=head, mode="w") as tar:
+            d = _tarfile.TarInfo("data")
+            d.type = _tarfile.DIRTYPE
+            tar.addfile(d)
+            big = _tarfile.TarInfo("data/huge.bin")
+            big.size = 4 << 30  # 4 GiB, still a plain ustar header
+            tar.addfile(big)  # header only; no data written
+        self._head = head.getvalue()[:1024]  # exactly the two 512-byte headers
+        self.pos = 0
+        self.limit = len(self._head) + 64 * 1024  # tolerance for tarfile's read-ahead
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        if self.pos >= self.limit:
+            raise AssertionError("the seed check read the contents of a large file")
+        chunk = (self._head[self.pos:] if self.pos < len(self._head) else b"\0" * 512)[:len(b)]
+        b[:len(chunk)] = chunk
+        self.pos += len(chunk)
+        return len(chunk)
+
+
+def test_seed_check_a_large_seed_is_found_without_reading_its_contents(cp):
+    stream = _HugeSeed()
+    cp.streams["/data"] = _FakeCp(io.BufferedReader(stream))
+    assert run_http.seeded_volumes("c", "img", ["/data"]) == [("/data", 1)]
+    assert stream.pos <= stream.limit
+
+
+def test_seed_check_a_stalled_copy_times_out_and_fails_closed(cp, monkeypatch):
+    import time
+    # a process that never writes, like a hung `docker cp`
+    monkeypatch.setattr(run_http.subprocess, "Popen", lambda cmd, **kw: _REAL_POPEN(
+        [sys.executable, "-c", "import time; time.sleep(60)"], **kw))
+    started = time.monotonic()
+    with pytest.raises(run_http._Step, match=r"timeout: docker cp of VOLUME /data for the seed check exceeded 0.5 s"):
+        run_http.seeded_volumes("c", "img", ["/data"], timeout=0.5)
+    assert time.monotonic() - started < 20
+
+
+def test_a_seed_check_error_stops_before_the_service_and_removes_the_check(docker, tmp_path, monkeypatch):
+    docker.volumes = '{"/data":{}}'
+
+    def broken(container, image, volumes, timeout=120):
+        docker.calls.append(["docker", "seed-check", container])
+        raise run_http._Step("docker cp of VOLUME /data for the seed check failed (exit 1): boom")
+    monkeypatch.setattr(run_http, "seeded_volumes", broken)
+    rc, doc, raw = _drive(tmp_path)
+    assert rc == 1 and doc["reason"].startswith("docker cp of VOLUME /data for the seed check failed")
+    assert raw.startswith("BENCH_VERIFY_FAIL endpoint=json docker cp of VOLUME /data")
+    assert _kinds(docker) == ["build", "image volumes", "seed-check", "rm"]  # no network, no service
 
 
 def test_a_failing_seed_check_fails_closed_and_is_removed(docker, tmp_path):
@@ -744,7 +926,7 @@ def test_e2e_an_image_that_ships_files_at_a_volume_fails_before_running(tmp_path
     assert run.returncode == 1, run.stdout + run.stderr
     doc = json.loads((tmp_path / "result.json").read_text())
     assert doc["status"] == "failed"
-    assert doc["reason"].startswith("image ships files at VOLUME /data (2 entries)"), doc["reason"]
+    assert doc["reason"].startswith("image ships files at VOLUME /data; "), doc["reason"]
     assert "Move them outside the VOLUME path" in doc["reason"]
     assert _volumes() - before == set() and _left_over() == []
 
@@ -760,7 +942,7 @@ def test_e2e_the_seed_check_sees_image_files_and_runs_nothing(tmp_path):
     before = _volumes()
     try:
         assert run_http.seeded_volumes(name, image, ["/data", "/app", "/nothing-here"]) == [
-            ("/data", 2), ("/app", 1)]
+            ("/data", 1), ("/app", 1)]
         state = subprocess.run(["docker", "inspect", "--format", "{{.State.Status}}", name],
                                capture_output=True, text=True).stdout.strip()
         assert state == "created"  # never started: no catalog code ran
@@ -768,3 +950,54 @@ def test_e2e_the_seed_check_sees_image_files_and_runs_nothing(tmp_path):
     finally:
         subprocess.run(["docker", "rm", "-fv", name], capture_output=True)
     assert _left_over() == []
+
+
+
+@e2e
+@pytest.mark.parametrize("mode,expected", [
+    ("fail", "docker cp of VOLUME /data for the seed check failed (exit 1): shim: daemon unavailable"),
+    ("garbage", "docker cp of VOLUME /data for the seed check returned an unreadable tar"),
+])
+def test_e2e_a_broken_docker_cp_fails_closed_with_no_leftovers(tmp_path, mode, expected):
+    """Regression for the review of PR #69: a `docker cp` that fails or returns garbage
+    used to count as "nothing seeded", so a seeded image could run. Real Docker for
+    everything except `docker cp`, which a PATH shim breaks."""
+    import shutil as _sh
+    real = _sh.which("docker")
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "docker").write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = cp ]; then\n'
+        + ('  echo "shim: daemon unavailable" >&2; exit 1\n' if mode == "fail"
+           else '  printf "not a tar stream at all"; exit 0\n')
+        + "fi\n"
+        f'exec "{real}" "$@"\n')
+    (shim / "docker").chmod(0o755)
+    before = _volumes()
+    env = dict(os.environ, PATH=f"{shim}:{os.environ['PATH']}")
+    run = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "run_http.py"), str(CATALOG), IMPL, "--endpoint", "json",
+         "--variant", "volume-seeded", "--out", str(tmp_path / "o")], capture_output=True, text=True, env=env)
+    assert run.returncode == 1, run.stdout + run.stderr
+    doc = json.loads((tmp_path / "o" / "result.json").read_text())
+    assert doc["status"] == "failed" and doc["reason"].startswith(expected), doc["reason"]
+    assert _left_over() == [] and _volumes() - before == set()
+
+
+@e2e
+def test_e2e_empty_directories_at_a_volume_are_not_seeded(tmp_path):
+    image = "bench-catalog/seed-dirs:local"
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text("FROM python:3.12.11-slim-bookworm\n"
+                                    "RUN mkdir -p /data/logs/old /data/cache\nVOLUME /data\n")
+    assert subprocess.run(["docker", "build", "-q", "-t", image, str(ctx)], capture_output=True).returncode == 0
+    name = f"bench-http-t{os.urandom(6).hex()}-seed"
+    before = _volumes()
+    try:
+        assert run_http.seeded_volumes(name, image, ["/data"]) == []
+    finally:
+        subprocess.run(["docker", "rm", "-fv", name], capture_output=True)
+        subprocess.run(["docker", "rmi", "-f", image], capture_output=True)
+    assert _left_over() == [] and _volumes() - before == set()

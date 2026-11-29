@@ -214,9 +214,7 @@ def run_container(args, impl, framework, test, fetch):
             created.append('seed-check')
             seeded = seeded_volumes(seed_check, image, volumes)
             if seeded:
-                listing = ', '.join(
-                    f'{p} ({"100 or more entries" if n >= 100 else f"{n} entr" + ("y" if n == 1 else "ies")})'
-                    for p, n in seeded)
+                listing = ', '.join(p for p, _ in seeded)
                 return http_type.Outcome(http_type.FAILED, (
                     f'image ships files at VOLUME {listing}; a VOLUME path is an empty bounded tmpfs '
                     'in the service, so these files would be hidden. Move them outside the VOLUME '
@@ -274,14 +272,50 @@ class _Terminated(BaseException):
     """SIGTERM arrived during run_container; raised so that `finally` cleans up."""
 
 
+class _TailReader:
+    """File-like wrapper that counts bytes and keeps the last 1024 read."""
+
+    def __init__(self, raw):
+        self.raw, self.total, self.tail = raw, 0, b''
+
+    def read(self, n=-1):
+        data = self.raw.read(n)
+        self.total += len(data)
+        self.tail = (self.tail + data)[-1024:]
+        return data
+
+    def drain(self, limit):
+        left = limit
+        while left > 0:
+            chunk = self.read(min(65536, left))
+            if not chunk:
+                return
+            left -= len(chunk)
+        raise ValueError(f'more than {limit} bytes after the last directory header')
+
+    def complete(self):
+        return self.total >= 1024 and self.total % 512 == 0 and self.tail == b'\0' * 1024
+
+
+# `docker cp` stderr for a path the image does not have; only this counts as "empty".
+_MISSING_PATH_RE = re.compile(r'Could not find the file .+ in container ')
+
+
 def seeded_volumes(container, image, volumes, timeout=120):
-    """[(path, entries)] for declared VOLUME paths where the image ships files.
+    """[(path, entries)] for declared VOLUME paths where the image ships files (spec 013 R-10).
 
     Creates (never starts) `container` from `image` with the service's mounts and
-    streams `docker cp` of each path, stopping at the first entry below the path.
-    Raises _Step when Docker fails. The caller removes the container.
+    reads `docker cp <container>:<path> -` as a tar stream. A path counts as seeded
+    as soon as one entry below it is not a directory (a file, a link, a device...);
+    reading stops at that entry's header, so a large file's contents are never
+    read. A tree of empty directories is not seeded: the service may create them in
+    its tmpfs. Fail closed: only `docker cp`'s "Could not find the file" error means
+    the image has nothing there; any other nonzero exit, a malformed or truncated
+    tar, or more than `timeout` seconds per path raises _Step. The caller removes
+    the container.
     """
     import tarfile
+    import threading
     try:
         made = subprocess.run(http_runtime.seed_check_create_args(container, image, volumes),
                               capture_output=True, text=True, timeout=60)
@@ -291,27 +325,65 @@ def seeded_volumes(container, image, volumes, timeout=120):
         raise _Step(f'docker create of the volume seed check failed (exit {made.returncode})')
     seeded = []
     for path in volumes:
-        proc = subprocess.Popen(http_runtime.copy_out_args(container, path),
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        entries = 0
-        try:
-            with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
-                for member in tar:
-                    if '/' in member.name.strip('/'):
-                        entries += 1
-                        if entries >= 100:  # enough to know; do not read a large tree
-                            break
-        except (tarfile.TarError, OSError):
-            entries = entries or 0
-        finally:
-            proc.kill()
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                pass
-        if entries:
-            seeded.append((path, entries))
+        found = _seeded_entries(path, container, timeout, tarfile, threading)
+        if found:
+            seeded.append((path, found))
     return seeded
+
+
+def _seeded_entries(path, container, timeout, tarfile, threading):
+    """Non-directory entries under `path` in the image (capped at 100), or _Step."""
+    proc = subprocess.Popen(http_runtime.copy_out_args(container, path),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    timed_out = []
+
+    def expire():
+        timed_out.append(True)
+        proc.kill()
+    timer = threading.Timer(timeout, expire)
+    timer.start()
+    entries, stopped_early, tar_error = 0, False, None
+    stream = _TailReader(proc.stdout)
+    try:
+        try:
+            with tarfile.open(fileobj=stream, mode='r|') as tar:
+                for member in tar:
+                    below = '/' in member.name.strip('/')
+                    if below and not member.isdir():
+                        entries += 1
+                        stopped_early = True  # one header is enough: never read the data
+                        break
+            if not stopped_early:
+                # only directory headers: the stream must end as a complete archive does
+                # (whole 512-byte blocks, ending in two zero blocks); a cut stream does not
+                stream.drain(limit=1 << 20)
+                if not stream.complete():
+                    tar_error = 'truncated archive (no end-of-archive marker)'
+        except (tarfile.TarError, OSError, EOFError, ValueError) as e:
+            tar_error = e
+    finally:
+        timer.cancel()
+        if stopped_early:
+            proc.kill()
+        try:
+            _, err = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _, err = proc.communicate()
+    if timed_out:
+        raise _Step(f'timeout: docker cp of VOLUME {path} for the seed check exceeded {timeout:g} s')
+    if stopped_early:
+        return entries
+    message = (err or b'').decode('utf-8', 'replace').strip()
+    if proc.returncode:
+        if _MISSING_PATH_RE.search(message):
+            return 0  # the image has nothing at this path
+        last = message.splitlines()[-1] if message else 'no message'
+        raise _Step(f'docker cp of VOLUME {path} for the seed check failed '
+                    f'(exit {proc.returncode}): {last}')
+    if tar_error is not None:
+        raise _Step(f'docker cp of VOLUME {path} for the seed check returned an unreadable tar: {tar_error}')
+    return 0
 
 
 class _Step(Exception):
