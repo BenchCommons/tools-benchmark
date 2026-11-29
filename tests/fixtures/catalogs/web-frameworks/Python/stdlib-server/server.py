@@ -41,11 +41,12 @@ def _writable(path):
         return False
 
 
-def _limited(*paths):
-    """True when one of the cgroup files holds a number (v2 prints `max` for no limit)."""
+def _limited(*paths, at_most=2 ** 60):
+    """True when one of the cgroup files holds a number no larger than `at_most`
+    (cgroup v2 prints `max` for no limit)."""
     for path in paths:
         value = (_read(path) or "").split()
-        if value and value[0] != "max" and value[0].isdigit() and int(value[0]) < 2 ** 60:
+        if value and value[0] != "max" and value[0].isdigit() and int(value[0]) <= at_most:
             return True
     return False
 
@@ -85,7 +86,9 @@ def probe():
         failing.append("tmp-not-writable")
     if not _limited("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
         failing.append("memory-limit")
-    if not _limited("/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids/pids.max"):
+    # some hosts give every container a large default pids limit, so require one that
+    # only an explicit --pids-limit gives (the policy default is 512)
+    if not _limited("/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids/pids.max", at_most=1024):
         failing.append("pids-limit")
     if not _limited("/sys/fs/cgroup/cpu.max"):
         failing.append("cpu-limit")
