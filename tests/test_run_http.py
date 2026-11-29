@@ -740,6 +740,112 @@ def test_missing_dockerfile_is_a_failure(docker, tmp_path):
     assert "dockerfile not found" in json.loads((tmp_path / "o" / "result.json").read_text())["reason"]
 
 
+# --- spec 011 R-12: the Dockerfile stays inside the implementation directory (#63) ---
+
+def _catalog_with(tmp_path, **variant):
+    """A copy of the fixture catalog whose `default` variant gets `variant` keys."""
+    catalog = tmp_path / "cat"
+    shutil.copytree(CATALOG, catalog)
+    cfg = catalog / IMPL / "benchmark_config.json"
+    data = json.loads(cfg.read_text())
+    data["tests"][0]["default"].update(variant)
+    cfg.write_text(json.dumps(data))
+    return catalog
+
+
+def _drive_catalog(catalog, tmp_path):
+    out = tmp_path / "o"
+    rc = run_http.main([str(catalog), IMPL, "--endpoint", "json", "--out", str(out),
+                        "--date-delay", "0"], fetch=_fetch_from("json ok"))
+    return rc, json.loads((out / "result.json").read_text()), (out / "raw.txt").read_text()
+
+
+@pytest.mark.parametrize("override,reason", [
+    ("/etc/passwd", "must be relative to the implementation directory"),
+    ("/tmp/x.dockerfile", "must be relative to the implementation directory"),
+    ("~/x.dockerfile", "must be relative to the implementation directory"),
+    ("../stdlib-server/stdlib-server.dockerfile", "must not contain .. segments"),
+    ("sub/../../x.dockerfile", "must not contain .. segments"),
+    ("..", "must not contain .. segments"),
+    ("a\\..\\b.dockerfile", "must not contain NUL or backslash"),
+    ("a\u0000b", "must not contain NUL or backslash"),
+    (".", "resolves outside the implementation directory"),
+    ("./", "resolves outside the implementation directory"),
+])
+def test_an_unsafe_dockerfile_override_fails_before_docker_build(docker, tmp_path, override, reason):
+    rc, doc, raw = _drive_catalog(_catalog_with(tmp_path, dockerfile=override), tmp_path)
+    assert rc == 1 and doc["status"] == "failed" and reason in doc["reason"], doc
+    assert raw.startswith("BENCH_VERIFY_FAIL endpoint=json dockerfile ")
+    assert docker.calls == []  # no docker build, nothing started
+
+
+def test_a_symlinked_dockerfile_that_escapes_fails_before_docker_build(docker, tmp_path):
+    outside = tmp_path / "outside.dockerfile"
+    outside.write_text("FROM scratch\n")
+    catalog = _catalog_with(tmp_path, dockerfile="escape.dockerfile")
+    (catalog / IMPL / "escape.dockerfile").symlink_to(outside)
+    rc, doc, _ = _drive_catalog(catalog, tmp_path)
+    assert rc == 1 and "resolves outside the implementation directory" in doc["reason"]
+    assert docker.calls == []
+
+
+def test_a_symlinked_directory_that_escapes_fails_before_docker_build(docker, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "x.dockerfile").write_text("FROM scratch\n")
+    catalog = _catalog_with(tmp_path, dockerfile="linked/x.dockerfile")
+    (catalog / IMPL / "linked").symlink_to(elsewhere, target_is_directory=True)
+    rc, doc, _ = _drive_catalog(catalog, tmp_path)
+    assert rc == 1 and "resolves outside the implementation directory" in doc["reason"]
+    assert docker.calls == []
+
+
+def test_a_framework_name_that_escapes_fails_before_docker_build(docker, tmp_path):
+    # the default name is <framework>.dockerfile, and `framework` is catalog input too
+    catalog = tmp_path / "cat"
+    shutil.copytree(CATALOG, catalog)
+    cfg = catalog / IMPL / "benchmark_config.json"
+    data = json.loads(cfg.read_text())
+    data["framework"] = "../../../../x"
+    cfg.write_text(json.dumps(data))
+    rc, doc, _ = _drive_catalog(catalog, tmp_path)
+    assert rc == 1 and "must not contain .. segments" in doc["reason"]
+    assert docker.calls == []
+
+
+def test_a_valid_dockerfile_override_is_built_with_its_path_inside_the_directory(docker, tmp_path):
+    catalog = _catalog_with(tmp_path, dockerfile="docker/custom.dockerfile")
+    (catalog / IMPL / "docker").mkdir()
+    (catalog / IMPL / "docker" / "custom.dockerfile").write_text("FROM scratch\n")
+    rc, doc, _ = _drive_catalog(catalog, tmp_path)
+    assert rc == 0 and doc["status"] == "verified"
+    build = next(c for c in docker.calls if c[1] == "build")
+    assert build[build.index("-f") + 1] == str(catalog / IMPL / "docker" / "custom.dockerfile")
+    assert build[-1] == str(catalog / IMPL)
+
+
+def test_a_symlink_that_stays_inside_the_directory_is_accepted(docker, tmp_path):
+    catalog = _catalog_with(tmp_path, dockerfile="alias.dockerfile")
+    (catalog / IMPL / "alias.dockerfile").symlink_to("stdlib-server.dockerfile")
+    rc, doc, _ = _drive_catalog(catalog, tmp_path)
+    assert rc == 0 and _kinds(docker)[0] == "build"
+
+
+def test_a_missing_override_is_not_found_before_docker_build(docker, tmp_path):
+    rc, doc, _ = _drive_catalog(_catalog_with(tmp_path, dockerfile="nope.dockerfile"), tmp_path)
+    assert rc == 1 and doc["reason"] == "dockerfile not found: nope.dockerfile"
+    assert docker.calls == []
+
+
+@pytest.mark.parametrize("override", ["", 7, None, ["a"]])
+def test_a_non_string_or_empty_override_falls_back_to_the_naming_rule(docker, tmp_path, override):
+    # spec 011 R-3 naming: only a non-empty string overrides; anything else uses <framework>.dockerfile
+    rc, doc, _ = _drive_catalog(_catalog_with(tmp_path, dockerfile=override), tmp_path)
+    assert rc == 0
+    build = next(c for c in docker.calls if c[1] == "build")
+    assert build[build.index("-f") + 1].endswith("stdlib-server.dockerfile")
+
+
 @pytest.mark.parametrize("argv,message", [
     (["--endpoint", "grpc"], "--endpoint"),
     (["--endpoint", "json", "--variant", "a b"], "invalid variant"),

@@ -11,3 +11,4 @@ Spec: [spec.md](spec.md). Plan: [plan.md](plan.md). Issue: #58. One commit per t
 - [x] 7 Docs: spec 010 (R-12 row, Out of scope), spec 010 plan status, `docs/specs/ROADMAP.md`, README section.
 - [x] 8 Final check: `ruff check toolset tests tools`, `pytest -q`, `compileall`, E2E, acceptance 5 diff.
 - [x] 9 Container isolation (R-11), specified and implemented in spec 013 (issue #62).
+- [x] 10 Dockerfile confinement (R-12, acceptance 5a), issue #63: `resolve_dockerfile` in `tools/run_http.py`, tests in `tests/test_run_http.py`.
