@@ -1,0 +1,12 @@
+# 013 HTTP Service Container Isolation: Tasks
+
+Spec: [spec.md](spec.md). Plan: [plan.md](plan.md). Issue: #62. Signed Conventional Commits; AI co-authorship only as a `Co-Authored-By:` trailer.
+
+- [x] 1 Spec 013, plan, tasks; spec 011 R-3 points to it; ROADMAP row.
+- [x] 2 `tools/http_runtime.py` and `tests/test_http_runtime.py` (R-2, R-4, R-5, acceptance 1).
+- [x] 3 `tools/http_forward.py` and its tests (R-3, acceptance 4).
+- [x] 4 `tools/docker_util.py` `remove_network` and tests.
+- [x] 5 `tools/run_http.py` sequence, cleanup and options (R-1, R-7, R-8); `tests/test_run_http.py` with mocked Docker (acceptance 2).
+- [x] 6 Fixture `probe` variant, Docker E2E and negative control (R-9, acceptance 3); CI job `catalog-http-e2e` already runs `tests/test_run_http.py`.
+- [x] 7 README `http` bullet.
+- [ ] 8 After #59 merges: rebase onto the default branch and retarget the PR.

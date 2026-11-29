@@ -1,0 +1,28 @@
+# 013 HTTP Service Container Isolation: Plan
+
+Spec: [spec.md](spec.md). Issue #62.
+
+## Design
+
+- `tools/http_runtime.py` (stdlib, pure) builds every `docker` argument list: `service_args`, `forwarder_create_args`, `network_create_args`, `network_connect_args`, `start_args`, plus `Limits`, the one place that validates memory, CPU and pid limits. Tests assert the lists without Docker.
+- `tools/http_forward.py` is the forwarder process. It is a script and not an image so that no image of ours has to be built or published; it is mounted read-only into a stock Python image (the tag already used by the fixture catalog).
+- `tools/run_http.py` `run_container` runs the sequence of R-7 and keeps a list of what it created, so one `finally` removes exactly that, in order. `tools/docker_util.py` gains `remove_network` (retries while `--rm` is still removing the containers).
+- Why a forwarder and not a single container: an internal network has no route out but also cannot publish a port, and `--network none` cannot publish either (see the table in the spec). A bridge without masquerade did not stop egress on Docker Desktop. The forwarder is the smallest thing that keeps the host-side contract (a loopback port) while leaving the untrusted container without a way out.
+
+## Decisions
+
+1. **Untrusted code never has a route out; BT's forwarder does.** The forwarder is on the default bridge, so it could in principle open connections. It runs only a 60-line script that connects to one fixed target, is hardened like the service, and has no secrets. The service cannot use it as a pivot: the forwarder only forwards its published port to the service itself.
+2. **One policy, no per-catalog switches.** An implementation that cannot run under the policy fails with its reason. Widening the policy is a change to the spec.
+3. **`exec` stays allowed on `/tmp`** (spec R-6); everything else on the root is read-only.
+4. **Probe in the fixture, not in the driver.** The driver cannot see inside the container; a fixture that tests its own surroundings proves the policy was applied, and its `--probe` mode gives a negative control.
+5. **No new result keys.** The policy is a property of how the cell ran, not a measurement; `result.json` is unchanged.
+
+## Conflicts with open work
+
+- PR #59 is the base. When it merges, rebase this branch onto the default branch.
+- PR #61 (spec 012) edits `README.md` (the catalog-contract section) and `ROADMAP.md`; this branch edits the `http` bullet and one `ROADMAP.md` row. Expect an adjacent-hunk conflict in whichever merges second; nothing is copied between them.
+
+## Status and blockers
+
+- Done: R-1 to R-9. Verified with Docker 29.9.3 (Docker Desktop, linux/aarch64): the probe is `verified` under the policy, the plain control fails every check, and removing any single option makes that check fail; default, wrong, probe and bad-port variants leave no container or network.
+- Not verified here: Linux x86_64 with the host Docker engine (CI job `catalog-http-e2e` does it), rootless Docker, and a catalog image that needs a writable root.
