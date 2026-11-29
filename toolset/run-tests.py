@@ -13,6 +13,7 @@ from toolset.utils.scaffolding import Scaffolding
 from toolset.utils.audit import Audit
 from toolset.utils import resources, summary
 from toolset.utils import cleaner
+from toolset.utils import catalog_source
 from toolset.utils.benchmark_config import BenchmarkConfig
 from toolset.utils.output_helper import log
 
@@ -75,6 +76,26 @@ def build_parser():
         list, using the semantics of python's range function, e.g. 1:3:15 creates [1, 4, 7, 10, 13] while
         0:1:5 creates [0, 1, 2, 3, 4]
         ''')
+
+    # Catalog source (spec 012)
+    parser.add_argument(
+        '--catalog',
+        default=None,
+        help='Locked catalog id from catalogs.lock.json (default: ssg). With ./ssgberk, '
+             'the locked commit is fetched into .catalogs/<id> when --catalog-dir is absent'
+    )
+    parser.add_argument(
+        '--catalog-dir',
+        default=None,
+        help='Catalog checkout to run (a path inside the toolset container; ./ssgberk '
+             'mounts the host path you give it at /catalog). Default: frameworks/ under FWROOT'
+    )
+    parser.add_argument(
+        '--no-index-check',
+        action='store_true',
+        default=False,
+        help='Skip the catalog index checks (./ssgberk runs the catalog index.check command in an isolated container)'
+    )
 
     # Suite options
     parser.add_argument(
@@ -397,6 +418,16 @@ def main(argv=None):
     if args.cell is not None and not args.suite:
         log("--cell requires --suite", color=Fore.RED)
         return 1
+
+    if not (args.parse or args.clean or args.new):
+        # Refuse an unsupported or stale catalog before anything is built (spec 012 R-6)
+        try:
+            args.catalog_provenance = catalog_source.preflight(
+                catalog_source.resolve_root(os.getenv('FWROOT', ''), args.catalog_dir),
+                args.catalog, skip_index=args.no_index_check)
+        except catalog_source.CatalogError as e:
+            log(str(e), color=Fore.RED)
+            return 1
 
     if args.suite:
         explicit = [a for a in argv[1:] if a.split('=')[0] in SUITE_CONFLICTS]

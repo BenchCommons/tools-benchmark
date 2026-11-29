@@ -57,6 +57,8 @@ def _patched_main(monkeypatch, **cfg):
         return ns
 
     monkeypatch.setattr(run_tests, "BenchmarkConfig", fake_config)
+    # the catalog preflight has its own tests (tests/test_catalog_source.py)
+    monkeypatch.setattr(run_tests.catalog_source, "preflight", lambda *a, **k: None)
     bench = mock.Mock()
     monkeypatch.setattr(run_tests, "Benchmarker", lambda config: bench)
     monkeypatch.setattr(run_tests.signal, "signal", lambda *a: None)

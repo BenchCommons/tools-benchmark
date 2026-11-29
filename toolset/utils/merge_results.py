@@ -10,7 +10,7 @@ import json
 import os
 import uuid
 
-from toolset.utils import summary
+from toolset.utils import catalog_source, summary
 
 DESCRIPTION = 'GitHub Actions ubuntu-24.04, one runner per generator'
 
@@ -64,6 +64,10 @@ def merge(results):
             for name in set(r.get('frameworks') or []) | set(
                     (r.get('rawData') or {}).get('datarate') or {}):
                 merged['fingerprints'][name] = fp
+    # Spec 012 R-9: inputs of one catalog must share a source commit (CatalogError otherwise)
+    catalog = catalog_source.merge_provenance([r.get('catalog') for r in results])
+    if catalog is not None:
+        merged['catalog'] = catalog
     merged.pop('schemaVersion', None)
     if any(r.get('schemaVersion') == 2 for r in results):
         merged['schemaVersion'] = 2
@@ -107,6 +111,11 @@ def main(argv=None):
                 environments[name] = f.read()
     if not results:
         print('no readable results')
+        return 1
+    try:  # refuse the whole round before writing anything
+        catalog_source.merge_provenance([r.get('catalog') for r in results])
+    except catalog_source.CatalogError as e:
+        print(e)
         return 1
 
     if args.by_cell:

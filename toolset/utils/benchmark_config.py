@@ -4,6 +4,7 @@ import time
 import uuid
 
 from toolset.benchmark.test_types import *
+from toolset.utils import catalog_source
 from toolset.utils.output_helper import QuietOutputStream
 
 
@@ -76,7 +77,12 @@ class BenchmarkConfig:
 
         # Remember directories
         self.fw_root = os.getenv('FWROOT')
-        self.lang_root = os.path.join(self.fw_root, "frameworks")
+        # The catalog checkout: --catalog-dir, else frameworks/ (spec 012 R-4)
+        self.lang_root = catalog_source.resolve_root(
+            self.fw_root, getattr(args, 'catalog_dir', None))
+        # results.json `catalog` (spec 010 R-19); the run-tests preflight already computed it
+        self.catalog = getattr(args, 'catalog_provenance', None) or catalog_source.describe(
+            self.lang_root, getattr(args, 'catalog', None))
         self.results_root = os.path.join(self.fw_root, "results")
         self.scaffold_root = os.path.join(self.fw_root, "toolset", "scaffolding")
 

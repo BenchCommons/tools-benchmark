@@ -7,7 +7,7 @@ Tool: builds each catalog implementation in Docker, runs it and records reproduc
 
 ## Stack and commands
 - Python 3.12. `./ssgberk` builds the toolset image and runs `toolset/run-tests.py`.
-- `frameworks/` is a submodule pointing to `BenchCommons/catalog-ssg`.
+- The catalog is not a submodule: `catalogs.lock.json` pins `BenchCommons/catalog-ssg` (and the others) by full commit SHA; `./ssgberk` fetches it into `.catalogs/<id>` or takes `--catalog-dir`. Spec 012.
 - Results are written to `results/<ts>/results.json` and published under `docs/results/<date>/<suite>/<cell>/`.
 - Checks: ruff (py312), pytest, compileall, docker build.
 - Specs and their order: `docs/specs/` (see `ROADMAP.md`).

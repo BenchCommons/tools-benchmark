@@ -4,7 +4,7 @@ pythonpath = ["."]
 
 [tool.ruff]
 target-version = "py312"
-extend-exclude = ["frameworks"]
+extend-exclude = ["frameworks", ".catalogs"]
 
 [tool.ruff.lint]
 select = ["E9", "F63", "F7", "F82", "UP003", "UP004", "UP008", "UP025"]

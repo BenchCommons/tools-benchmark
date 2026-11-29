@@ -12,6 +12,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -19,6 +21,7 @@ jobs:
       - run: python -m compileall -q toolset
       - run: ruff check toolset tests tools
       - run: python tools/check_catalog.py tests/fixtures/catalogs/algorithms
+      - run: python tools/catalog_lock.py validate
       - run: pytest -q
       - run: docker build -t ssgberk/toolset - < Dockerfile
 
@@ -28,11 +31,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true
-      - run: ./ssgberk --test hugo -nf 10 -cs 0.500 -mr 1
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-catalog
+        with:
+          id: ssg
+      - run: ./ssgberk --catalog ssg --catalog-dir .catalogs/ssg --test hugo -nf 10 -cs 0.500 -mr 1
       - run: |
           R=$(ls -td results/*/ | head -1)
           jq -e '.rawData.datarate.hugo[0].mean > 0' "$R/results.json"
+          jq -e --arg c "$(python3 tools/catalog_lock.py get ssg commit)" \
+            '.catalog.name == "ssg" and .catalog.commit == $c and .catalog.lock == "locked" and .catalog.dirty == false' \
+            "$R/results.json"
 
   catalog-algorithms-e2e:
     needs: toolset
@@ -40,6 +49,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -55,6 +66,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: docker build -t ssgberk/quality quality
       - name: Collector on the fixture site
         run: |
@@ -74,8 +87,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true
-      - run: ./ssgberk --test mdbook -nf 50 -cs 5 -mr 1 --quality
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-catalog
+        with:
+          id: ssg
+      - run: ./ssgberk --catalog ssg --catalog-dir .catalogs/ssg --test mdbook -nf 50 -cs 5 -mr 1 --quality
       - run: |
           R=$(ls -td results/*/ | head -1)
           jq -e '.rawData.datarate.mdbook[0].mean > 0' "$R/results.json"
