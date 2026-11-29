@@ -21,6 +21,7 @@ key) exit 1. Nothing is timed: no load is applied and no timing key is written.
 import argparse
 import json
 import math
+import ntpath
 import os
 import re
 import subprocess
@@ -78,14 +79,21 @@ def resolve_dockerfile(impl, name):
         return None, 'dockerfile name must be a non-empty string'
     if '\0' in name or '\\' in name:
         return None, f'dockerfile {name!r} must not contain NUL or backslash'
-    if os.path.isabs(name) or name.startswith('~'):
+    # ntpath: a drive (`C:x`, `C:\\x`) is never relative to the directory, on any host OS
+    if os.path.isabs(name) or name.startswith('~') or ntpath.splitdrive(name)[0]:
         return None, f'dockerfile {name!r} must be relative to the implementation directory'
     if '..' in name.split('/'):
         return None, f'dockerfile {name!r} must not contain .. segments'
+    if name.endswith('/'):
+        return None, f'dockerfile {name!r} must name a file, not a directory (no trailing /)'
     path = os.path.join(impl, name)
     real_impl = os.path.realpath(impl)
     real = os.path.realpath(path)
-    if os.path.commonpath([real_impl, real]) != real_impl or real == real_impl:
+    try:
+        inside = os.path.commonpath([real_impl, real]) == real_impl and real != real_impl
+    except ValueError:  # different drives on Windows, or mixed absolute and relative paths
+        inside = False
+    if not inside:
         return None, f'dockerfile {name!r} resolves outside the implementation directory'
     if not os.path.isfile(real):
         return None, f'dockerfile not found: {name}'

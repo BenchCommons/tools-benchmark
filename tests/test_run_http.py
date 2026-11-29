@@ -769,14 +769,28 @@ def _drive_catalog(catalog, tmp_path):
     ("..", "must not contain .. segments"),
     ("a\\..\\b.dockerfile", "must not contain NUL or backslash"),
     ("a\u0000b", "must not contain NUL or backslash"),
+    ("stdlib-server.dockerfile/", "must name a file, not a directory"),
+    ("docker/", "must name a file, not a directory"),
+    ("C:stdlib-server.dockerfile", "must be relative to the implementation directory"),
+    ("c:evil.dockerfile", "must be relative to the implementation directory"),
     (".", "resolves outside the implementation directory"),
-    ("./", "resolves outside the implementation directory"),
+    ("./", "must name a file, not a directory"),
 ])
 def test_an_unsafe_dockerfile_override_fails_before_docker_build(docker, tmp_path, override, reason):
     rc, doc, raw = _drive_catalog(_catalog_with(tmp_path, dockerfile=override), tmp_path)
     assert rc == 1 and doc["status"] == "failed" and reason in doc["reason"], doc
     assert raw.startswith("BENCH_VERIFY_FAIL endpoint=json dockerfile ")
     assert docker.calls == []  # no docker build, nothing started
+
+
+def test_a_commonpath_error_counts_as_outside_and_fails_before_docker_build(docker, tmp_path, monkeypatch):
+    # on Windows, os.path.commonpath raises ValueError for paths on different drives
+    def boom(paths):
+        raise ValueError("Paths don't have the same drive")
+    monkeypatch.setattr(run_http.os.path, "commonpath", boom)
+    rc, doc, _ = _drive_catalog(_catalog_with(tmp_path, dockerfile="stdlib-server.dockerfile"), tmp_path)
+    assert rc == 1 and "resolves outside the implementation directory" in doc["reason"]
+    assert docker.calls == []
 
 
 def test_a_symlinked_dockerfile_that_escapes_fails_before_docker_build(docker, tmp_path):
