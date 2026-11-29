@@ -409,7 +409,9 @@ def merge_provenance(items):
     commit that is missing or malformed (unknown source identity never counts as
     equal), a different catalog, a different or non-integer `contractVersion`, a
     different or malformed `lockedCommit` (the runs were judged against different
-    locks), or a mix of inputs with and without `catalog`. Inputs that all lack
+    locks), a `lock` its own fields contradict (`locked` needs commit equal to
+    lockedCommit and dirty false; `dirty` needs the same commits and dirty true),
+    or a mix of inputs with and without `catalog`. Inputs that all lack
     `catalog` (results from before spec 012) merge as before. The merged `lock` is
     the weakest one (`unlocked` over `dirty` over `locked`); the merged `dirty` is
     None when any input's tree state is unknown, else True if any input was dirty.
@@ -453,6 +455,15 @@ def merge_provenance(items):
     if len(locked) > 1:
         raise CatalogError(f'cannot merge results of catalog {name!r} that were judged against '
                            f'different locks: {", ".join(sorted(map(str, locked)))}')
+    for c in found:
+        # a claim the fields do not back is refused, never trusted (describe() cannot produce one)
+        state, commit, pinned, dirty = c.get('lock'), c['commit'], c.get('lockedCommit'), c.get('dirty')
+        if state == LOCKED and not (pinned is not None and commit == pinned and dirty is False):
+            raise CatalogError(f'cannot merge results of catalog {name!r}: lock=locked contradicts '
+                               f'commit={commit}, lockedCommit={pinned}, dirty={dirty!r}')
+        if state == DIRTY and not (pinned is not None and commit == pinned and dirty is True):
+            raise CatalogError(f'cannot merge results of catalog {name!r}: lock=dirty contradicts '
+                               f'commit={commit}, lockedCommit={pinned}, dirty={dirty!r}')
     order = (LOCKED, DIRTY, UNLOCKED)
     # a lock value this code does not know counts as the weakest one and is written as such
     rank = [order.index(c['lock']) if c.get('lock') in order else 2 for c in found]

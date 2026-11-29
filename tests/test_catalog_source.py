@@ -613,7 +613,7 @@ def test_merge_dirty_is_unknown_when_any_input_tree_was_not_inspected():
     assert merge_results.merge([unknown, dirty])["catalog"]["dirty"] is None
     assert merge_results.merge([unknown, clean])["catalog"]["lock"] == "unlocked"
     for odd in ("yes", 1, [], {}):
-        bad = _with(_result("d", SHA_A), dirty=odd)
+        bad = _with(_result("d", SHA_A, lock="unlocked"), dirty=odd)
         assert merge_results.merge([bad, clean])["catalog"]["dirty"] is None
 
 
@@ -621,6 +621,61 @@ def test_merge_dirty_is_known_only_when_every_input_knows_it():
     assert merge_results.merge([_result("a", SHA_A), _result("b", SHA_A)])["catalog"]["dirty"] is False
     one_dirty = _result("c", SHA_A, lock="dirty", dirty=True)
     assert merge_results.merge([_result("a", SHA_A), one_dirty])["catalog"]["dirty"] is True
+
+
+@pytest.mark.parametrize("claim,overrides", [
+    ("locked", {"dirty": True}),
+    ("locked", {"dirty": None}),
+    ("locked", {"dirty": "no"}),
+    ("locked", {"dirty": 0}),
+    ("locked", {"lockedCommit": SHA_B}),
+    ("locked", {"lockedCommit": None}),
+    ("dirty", {"dirty": False}),
+    ("dirty", {"dirty": None}),
+    ("dirty", {"lockedCommit": SHA_B}),
+    ("dirty", {"lockedCommit": None}),
+])
+def test_merge_refuses_a_lock_claim_its_own_fields_contradict(claim, overrides):
+    liar = _with(_result("a", SHA_A, lock=claim, dirty=(claim == "dirty")), **overrides)
+    with pytest.raises(cs.CatalogError, match=f"lock={claim} contradicts"):
+        merge_results.merge([liar])
+    # next to an honest result it is refused too (a moved lockedCommit is caught first)
+    with pytest.raises(cs.CatalogError, match=f"lock={claim} contradicts|different locks"):
+        merge_results.merge([liar, _result("b", SHA_A)])
+
+
+def test_merge_accepts_the_states_describe_can_produce():
+    consistent = [
+        _result("a", SHA_A, lock="locked", dirty=False),
+        _result("b", SHA_A, lock="dirty", dirty=True),
+        _with(_result("c", SHA_A, lock="unlocked", dirty=None), lockedCommit=SHA_A),
+        _with(_result("d", SHA_A, lock="unlocked", dirty=False), lockedCommit=SHA_A),
+    ]
+    assert merge_results.merge(consistent)["catalog"]["lock"] == "unlocked"
+    assert merge_results.merge(consistent[:2])["catalog"]["lock"] == "dirty"
+    # unlocked is the weakest claim: a different commit than the lock is a valid unlocked run
+    elsewhere = _with(_result("e", SHA_B, lock="unlocked", dirty=False), lockedCommit=SHA_A)
+    assert merge_results.merge([elsewhere])["catalog"]["lock"] == "unlocked"
+
+
+def test_merge_cli_refuses_a_contradictory_lock_claim_and_writes_nothing(tmp_path, capsys):
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps(_with(_result("g", SHA_A), dirty=True)))  # lock=locked, dirty=true
+    out = tmp_path / "out"
+    assert merge_results.main(["--out", str(out), str(p)]) == 1
+    assert "lock=locked contradicts" in capsys.readouterr().out and not out.exists()
+
+
+def test_describe_never_produces_a_contradictory_claim(tmp_path):
+    repo = tmp_path / "ssg"
+    sha = _repo(repo)
+    lock = tmp_path / "lock.json"
+    for pin in (sha, SHA_B):
+        lock.write_text(json.dumps(_locked(pin)))
+        for dirty in (False, True):
+            (repo / "README.md").write_text("x\n" if not dirty else "edited\n")
+            claim = cs.describe(str(repo), "ssg", str(lock))
+            assert cs.merge_provenance([claim])["lock"] == claim["lock"]
 
 
 def test_merge_refuses_different_contract_versions():
