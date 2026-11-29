@@ -18,9 +18,10 @@ def kill_container(name):
 
 def remove_container(name):
     """Kill and remove a container in any state, including created but never started
-    (`docker kill` refuses those and `--rm` never fires for them)."""
+    (`docker kill` refuses those and `--rm` never fires for them), together with its
+    anonymous volumes (`-v`). Named volumes are never removed by `-v`."""
     try:
-        subprocess.run(['docker', 'rm', '-f', name], capture_output=True, timeout=30)
+        subprocess.run(['docker', 'rm', '-fv', name], capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         print(f'could not remove container {name}', file=sys.stderr)
 

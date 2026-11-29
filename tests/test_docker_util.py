@@ -76,7 +76,7 @@ def test_remove_container_uses_rm_force_so_a_created_container_goes_too(monkeypa
     calls = []
     monkeypatch.setattr(docker_util.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
     docker_util.remove_container("bench-http-x-fwd")
-    assert calls == [["docker", "rm", "-f", "bench-http-x-fwd"]]
+    assert calls == [["docker", "rm", "-fv", "bench-http-x-fwd"]]  # -v: its anonymous volumes too
 
 
 def test_remove_container_swallows_timeouts(monkeypatch, capsys):

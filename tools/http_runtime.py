@@ -19,8 +19,10 @@ Only the host verifier can open the published port, and the service cannot start
 a connection to anything but the forwarder's side of the internal network (the
 bridge has no host-side address, so host services are not reachable either).
 """
+import json
 import math
 import os
+import posixpath
 import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -83,11 +85,65 @@ def network_create_args(network):
             '-o', 'com.docker.network.bridge.inhibit_ipv4=true', network]
 
 
-def service_args(name, image, network, limits):
-    """`docker run` for the catalog image: internal network only, nothing published."""
+# A Dockerfile `VOLUME` makes Docker create a disk-backed anonymous volume at run
+# time, which is writable although the root is read-only and is not bounded by any
+# tmpfs size. Each declared volume is therefore covered by a tmpfs of its own (a
+# mount at the same path replaces the volume, so none is created). tmpfs pages are
+# charged to the container's memory cgroup, so all tmpfs together stay under
+# --memory; the count and per-volume size bound them further.
+VOLUME_TMPFS_OPTIONS = 'rw,noexec,nosuid,nodev,size=64m'
+MAX_VOLUMES = 8
+_VOLUME_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]+')
+
+
+def image_volumes_args(image):
+    return ['docker', 'image', 'inspect', '--format', '{{json .Config.Volumes}}', image]
+
+
+def parse_volumes(output):
+    """Declared volume paths of an image from `image_volumes_args` output, or ValueError.
+
+    Fail closed: anything that is not a JSON object of plain absolute paths is refused,
+    because the paths go into `--tmpfs <path>:<options>` arguments.
+    """
+    text = (output or '').strip()
+    if text in ('', 'null'):
+        return []
+    try:
+        volumes = json.loads(text)
+    except ValueError:
+        raise ValueError(f'cannot read the image volumes: {text[:80]!r}') from None
+    if not isinstance(volumes, dict):
+        raise ValueError(f'cannot read the image volumes: {text[:80]!r}')
+    paths = []
+    for path in volumes:
+        normal = posixpath.normpath(path) if isinstance(path, str) else None
+        if not (isinstance(path, str) and _VOLUME_PATH_RE.fullmatch(path)) or normal == '/' \
+                or '..' in path.split('/') or '.' in path.split('/'):
+            raise ValueError(f'image declares an unsupported VOLUME {path!r} (plain absolute paths only)')
+        paths.append(normal)
+    covered = {m.split(':', 1)[0] for m in SERVICE_TMPFS}
+    extra = sorted(set(paths) - covered)
+    if len(extra) > MAX_VOLUMES:
+        raise ValueError(f'image declares {len(extra)} VOLUMEs; at most {MAX_VOLUMES} are supported')
+    return extra
+
+
+def volume_tmpfs(paths):
+    """One bounded tmpfs per declared volume path that the policy does not already mount."""
+    return tuple(f'{p}:{VOLUME_TMPFS_OPTIONS}' for p in paths)
+
+
+def service_args(name, image, network, limits, volumes=()):
+    """`docker run` for the catalog image: internal network only, nothing published.
+
+    `volumes` are the image's declared VOLUME paths (from `parse_volumes`); each
+    becomes a bounded tmpfs so that Docker creates no disk-backed anonymous volume.
+    """
     return (['docker', 'run', '-d', '--rm', '--name', name,
              '--network', network, '--network-alias', SERVICE_ALIAS]
-            + hardening(limits.memory, limits.cpus, limits.pids, SERVICE_TMPFS) + [image])
+            + hardening(limits.memory, limits.cpus, limits.pids,
+                        SERVICE_TMPFS + volume_tmpfs(volumes)) + [image])
 
 
 def forwarder_create_args(name, host_port, port, forwarder_image=FORWARDER_IMAGE):

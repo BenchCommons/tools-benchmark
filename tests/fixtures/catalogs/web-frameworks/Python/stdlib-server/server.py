@@ -1,6 +1,7 @@
 """Fixture web implementation: json and plaintext on port 8080 (stdlib only).
 
-SERVER_MODE=wrong serves a wrong body. SERVER_MODE=probe serves the right body only
+SERVER_MODE=wrong serves a wrong body. SERVER_MODE=volume serves the right body only if the declared VOLUME /data
+is a bounded tmpfs (spec 013 R-10). SERVER_MODE=probe serves the right body only
 when the container runs under the isolation policy of spec 013 (no capabilities,
 no new privileges, read-only root, memory, CPU and pid limits, no route out, no
 outbound connection or DNS). `python3 server.py --probe` prints the failing checks
@@ -99,6 +100,32 @@ def probe():
     return failing
 
 
+def volume_check():
+    """spec 013 R-10: the declared VOLUME /data must be a bounded tmpfs, the root read-only."""
+    mounts = {}
+    for line in (_read("/proc/self/mounts") or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 4:
+            mounts[fields[1]] = (fields[2], fields[3])
+    fstype, options = mounts.get("/data", (None, ""))
+    size = next((o for o in options.split(",") if o.startswith("size=")), None)
+    overflow = True
+    try:
+        with open("/data/fill", "wb") as f:
+            for _ in range(80):  # 80 MiB, more than the 64 MiB bound
+                f.write(b"\0" * (1 << 20))
+                f.flush()
+    except OSError:
+        overflow = False
+    finally:
+        try:
+            os.remove("/data/fill")
+        except OSError:
+            pass
+    ok = fstype == "tmpfs" and size is not None and not overflow and not _writable("/probe-root-write")
+    return {"ok": ok, "fstype": fstype, "size": size, "overflow": overflow}
+
+
 _PROBED = None
 
 
@@ -106,6 +133,9 @@ def _message():
     global _PROBED
     if WRONG:
         return "Hello, Moon!"
+    if MODE == "volume":
+        check = volume_check()
+        return "Hello, World!" if check["ok"] else "volume not bounded: " + json.dumps(check)
     if MODE == "probe":
         if _PROBED is None:
             _PROBED = probe()
@@ -136,5 +166,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if "--probe" in sys.argv:
         print(json.dumps(probe()))
+    elif "--volume-check" in sys.argv:
+        print(json.dumps(volume_check()))
     else:
         ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()

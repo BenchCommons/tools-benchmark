@@ -36,7 +36,7 @@ def _fetch_from(vector):
 def docker(monkeypatch):
     """Mocked docker: records every command; `state` steers the outcome."""
     state = SimpleNamespace(calls=[], build_rc=0, run_rc=0, timeout_on=None, port_open=True,
-                            fail_on=None, image_present=True)
+                            fail_on=None, image_present=True, volumes="null")
 
     def fake(cmd, **kw):
         state.calls.append(cmd)
@@ -45,11 +45,13 @@ def docker(monkeypatch):
         if cmd[1] == state.timeout_on or " ".join(cmd[1:3]) == state.timeout_on:
             raise subprocess.TimeoutExpired(cmd, kw["timeout"])
         rc = {"build": state.build_rc, "run": state.run_rc}.get(cmd[1], 0)
-        op = " ".join(cmd[1:3]) if cmd[1] in ("network", "image") else cmd[1]
+        op = _op(cmd)
         if op == "image inspect" and not state.image_present:
             rc = 1
         if op == state.fail_on:
             rc = 1
+        if op == "image volumes":
+            return SimpleNamespace(returncode=rc, stdout=state.volumes + "\n", stderr="")
         return SimpleNamespace(returncode=rc, stdout="", stderr="")
 
     monkeypatch.setattr(run_http.subprocess, "run", fake)
@@ -65,14 +67,20 @@ def _drive(tmp_path, *extra, fetch=None, endpoint="json", variant="default"):
     return rc, json.loads((tmp_path / "result.json").read_text()), (tmp_path / "raw.txt").read_text()
 
 
+def _op(cmd):
+    if cmd[1] == "image" and "{{json .Config.Volumes}}" in cmd:
+        return "image volumes"
+    return " ".join(cmd[1:3]) if cmd[1] in ("network", "image") else cmd[1]
+
+
 def _kinds(state):
-    """`build`, `image inspect`, `network create`, `run`, `create`, `network connect`, `start`,
-    `rm`, `network rm` (`pull` when the forwarder image is missing)."""
-    return [" ".join(c[1:3]) if c[1] in ("network", "image") else c[1] for c in state.calls]
+    """`build`, `image volumes`, `image inspect`, `network create`, `run`, `create`,
+    `network connect`, `start`, `rm`, `network rm` (`pull` when the forwarder image is missing)."""
+    return [_op(c) for c in state.calls]
 
 
-FULL = ["build", "image inspect", "network create", "run", "create", "network connect", "start",
-        "rm", "rm", "network rm"]
+FULL = ["build", "image volumes", "image inspect", "network create", "run", "create",
+        "network connect", "start", "rm", "rm", "network rm"]
 
 
 def test_verified_cell(docker, tmp_path):
@@ -95,7 +103,7 @@ def test_containers_are_named_published_through_the_forwarder_and_killed_by_name
     assert "-p" not in run and "--publish" not in run
     published = create[create.index("-p") + 1]
     assert published.startswith("127.0.0.1:") and published.endswith(":8080")
-    assert ["docker", "rm", "-f", name] in docker.calls and ["docker", "rm", "-f", forwarder] in docker.calls
+    assert ["docker", "rm", "-fv", name] in docker.calls and ["docker", "rm", "-fv", forwarder] in docker.calls
     network = run[run.index("--network") + 1]
     assert ["docker", "network", "rm", network] in docker.calls
 
@@ -172,18 +180,20 @@ def test_run_failure_kills(docker, tmp_path):
     docker.run_rc = 125
     rc, doc, _ = _drive(tmp_path)
     assert rc == 1 and "docker run failed" in doc["reason"]
-    assert _kinds(docker) == ["build", "image inspect", "network create", "run", "rm", "network rm"]
+    assert _kinds(docker) == ["build", "image volumes", "image inspect", "network create", "run",
+                              "rm", "network rm"]
 
 
 @pytest.mark.parametrize("step,kinds", [
-    ("network create", ["build", "image inspect", "network create", "network rm"]),
-    ("create", ["build", "image inspect", "network create", "run", "create", "rm", "rm",
-                "network rm"]),
-    ("network connect", ["build", "image inspect", "network create", "run", "create",
-                         "network connect", "rm", "rm", "network rm"]),
-    ("start", ["build", "image inspect", "network create", "run", "create", "network connect",
-               "start", "rm", "rm", "network rm"]),
-    ("pull", ["build", "image inspect", "pull"]),
+    ("image volumes", ["build", "image volumes"]),
+    ("network create", ["build", "image volumes", "image inspect", "network create", "network rm"]),
+    ("create", ["build", "image volumes", "image inspect", "network create", "run", "create",
+                "rm", "rm", "network rm"]),
+    ("network connect", ["build", "image volumes", "image inspect", "network create", "run",
+                         "create", "network connect", "rm", "rm", "network rm"]),
+    ("start", ["build", "image volumes", "image inspect", "network create", "run", "create",
+               "network connect", "start", "rm", "rm", "network rm"]),
+    ("pull", ["build", "image volumes", "image inspect", "pull"]),
 ])
 def test_a_failing_docker_step_fails_the_cell_and_cleans_up(docker, tmp_path, step, kinds):
     docker.fail_on = step
@@ -191,6 +201,43 @@ def test_a_failing_docker_step_fails_the_cell_and_cleans_up(docker, tmp_path, st
     rc, doc, raw = _drive(tmp_path)
     assert rc == 1 and doc["status"] == "failed" and raw.startswith("BENCH_VERIFY_FAIL endpoint=json ")
     assert _kinds(docker) == kinds
+
+
+def test_declared_volumes_become_bounded_tmpfs_on_the_service(docker, tmp_path):
+    docker.volumes = '{"/data":{},"/srv/cache":{},"/tmp":{}}'
+    rc, _, _ = _drive(tmp_path)
+    assert rc == 0
+    run = next(c for c in docker.calls if c[1] == "run")
+    tmpfs = [run[i + 1] for i, a in enumerate(run) if a == "--tmpfs"]
+    assert "/data:rw,noexec,nosuid,nodev,size=64m" in tmpfs
+    assert "/srv/cache:rw,noexec,nosuid,nodev,size=64m" in tmpfs
+    assert [t.split(":")[0] for t in tmpfs].count("/tmp") == 1  # already a policy tmpfs
+    assert "-v" not in run and "--volume" not in run and "--mount" not in run
+
+
+@pytest.mark.parametrize("volumes,reason", [
+    ('{"/":{}}', "unsupported VOLUME '/'"),
+    ('{"/data,size=10g":{}}', "unsupported VOLUME"),
+    ('{"/a:b":{}}', "unsupported VOLUME"),
+    ('{"relative":{}}', "unsupported VOLUME"),
+    ('{"/x/../etc":{}}', "unsupported VOLUME"),
+    ('{"/a b":{}}', "unsupported VOLUME"),
+    ('["/data"]', "cannot read the image volumes"),
+    ("not json", "cannot read the image volumes"),
+    ('{' + ",".join(f'"/v{i}":{{}}' for i in range(9)) + '}', "at most 8 are supported"),
+])
+def test_an_unsupported_declared_volume_fails_before_any_container(docker, tmp_path, volumes, reason):
+    docker.volumes = volumes
+    rc, doc, raw = _drive(tmp_path)
+    assert rc == 1 and doc["status"] == "failed" and reason in doc["reason"], doc
+    assert _kinds(docker) == ["build", "image volumes"]  # no network, no container
+
+
+def test_an_image_volume_inspect_failure_fails_closed(docker, tmp_path):
+    docker.fail_on = "image volumes"
+    rc, doc, _ = _drive(tmp_path)
+    assert rc == 1 and "cannot inspect the image volumes" in doc["reason"]
+    assert _kinds(docker) == ["build", "image volumes"]
 
 
 def test_the_forwarder_image_is_pulled_before_anything_starts(docker, tmp_path):
@@ -525,3 +572,79 @@ def test_e2e_sigterm_leaves_no_container_or_network(tmp_path):
             proc.kill()
         proc.communicate()
     assert _left_over() == []
+
+
+
+def _volumes():
+    return set(subprocess.run(["docker", "volume", "ls", "-q"], capture_output=True,
+                              text=True).stdout.split())
+
+
+@e2e
+@pytest.mark.parametrize("variant,expected_rc", [("volume", 0), ("volume-wrong", 1)])
+def test_e2e_a_declared_volume_is_a_bounded_tmpfs_and_no_volume_is_left(tmp_path, variant, expected_rc):
+    """The `volume` variant's Dockerfile declares VOLUME /data. Its server answers the right
+    body only if /data is a tmpfs of at most 64 MiB, a write past that fails, and the
+    root stays read-only (spec 013 R-10). No Docker volume may remain afterwards."""
+    before = _volumes()
+    run = _driver(tmp_path, "json", variant, "--date-delay", "1.1")
+    assert run.returncode == expected_rc, run.stdout + run.stderr
+    doc = json.loads((tmp_path / "result.json").read_text())
+    if expected_rc == 0:
+        assert doc["status"] == "verified", doc
+    else:
+        assert doc["status"] == "failed" and "Hello, World!" in doc["reason"]
+    assert _volumes() - before == set()
+    assert _left_over() == []
+
+
+@e2e
+def test_e2e_without_the_policy_the_volume_is_disk_backed_and_leaks(tmp_path):
+    """Negative control for the test above: a plain run of the same image gets an unbounded
+    ext4/overlay /data, and `docker rm -f` without -v leaves the anonymous volume."""
+    image = "bench-catalog/volume-control:local"
+    built = subprocess.run(["docker", "build", "-q", "-t", image, "-f",
+                            str(CATALOG / IMPL / "stdlib-server-volume.dockerfile"), str(CATALOG / IMPL)],
+                           capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    name = f"bench-http-t{os.urandom(6).hex()}"
+    before = _volumes()
+    try:
+        done = subprocess.run(["docker", "run", "--name", name, image, "python3", "/app/server.py",
+                               "--volume-check"], capture_output=True, text=True)
+        assert json.loads(done.stdout)["ok"] is False, done.stdout
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        leaked = _volumes() - before
+        assert leaked, "a plain run is expected to leave an anonymous volume"
+    finally:
+        subprocess.run(["docker", "rm", "-fv", name], capture_output=True)
+        for v in _volumes() - before:
+            subprocess.run(["docker", "volume", "rm", v], capture_output=True)
+    assert _volumes() - before == set()
+
+
+@e2e
+def test_e2e_sigterm_with_a_declared_volume_leaves_no_volume(tmp_path):
+    import signal
+    import time
+    before = _volumes()
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "tools" / "run_http.py"), str(CATALOG), IMPL, "--endpoint", "json",
+         "--variant", "volume-bad-port", "--start-timeout", "60", "--out", str(tmp_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(240):
+            ps = subprocess.run(["docker", "ps", "-q", "--filter", "name=bench-http-.*-fwd"],
+                                capture_output=True, text=True)
+            if ps.stdout.strip():
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError("the containers never started")
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=90) == 128 + signal.SIGTERM
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+    assert _left_over() == [] and _volumes() - before == set()

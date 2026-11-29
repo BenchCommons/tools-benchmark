@@ -9,4 +9,5 @@ Spec: [spec.md](spec.md). Plan: [plan.md](plan.md). Issue: #62. Signed Conventio
 - [x] 5 `tools/run_http.py` sequence, cleanup and options (R-1, R-7, R-8); `tests/test_run_http.py` with mocked Docker (acceptance 2).
 - [x] 6 Fixture `probe` variant, Docker E2E and negative control (R-9, acceptance 3); CI job `catalog-http-e2e` already runs `tests/test_run_http.py`.
 - [x] 7 README `http` bullet.
+- [x] 7a Declared volumes as bounded tmpfs, `docker rm -fv` (R-10, acceptance 3a); fixture variants `volume`, `volume-wrong`, `volume-bad-port`.
 - [ ] 8 After #59 merges: rebase onto the default branch and retarget the PR.

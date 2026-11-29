@@ -190,6 +190,16 @@ def run_container(args, impl, framework, test, fetch):
                                stdout=subprocess.DEVNULL, timeout=args.build_timeout)
         if build.returncode:
             return http_type.Outcome(http_type.FAILED, f'build failed (exit {build.returncode})'), None
+        # declared VOLUMEs become bounded tmpfs; anything unreadable fails before a run (spec 013 R-10)
+        inspected = subprocess.run(http_runtime.image_volumes_args(image), capture_output=True,
+                                   text=True, timeout=60)
+        if inspected.returncode:
+            return http_type.Outcome(http_type.FAILED, 'cannot inspect the image volumes '
+                                     f'(exit {inspected.returncode})'), None
+        try:
+            volumes = http_runtime.parse_volumes(inspected.stdout)
+        except ValueError as e:
+            return http_type.Outcome(http_type.FAILED, str(e)), None
         # the forwarder image is BT's, not the catalog's: have it before anything runs
         present = subprocess.run(http_runtime.image_present_args(args.forwarder_image),
                                  capture_output=True, text=True, timeout=60)
@@ -198,7 +208,7 @@ def run_container(args, impl, framework, test, fetch):
         created.append('network')
         docker(http_runtime.network_create_args(network), what='docker network create')
         created.append('service')
-        docker(http_runtime.service_args(name, image, network, limits), what='docker run')
+        docker(http_runtime.service_args(name, image, network, limits, volumes), what='docker run')
         created.append('forwarder')
         docker(http_runtime.forwarder_create_args(forwarder, host_port, port, args.forwarder_image),
                what='docker create')
