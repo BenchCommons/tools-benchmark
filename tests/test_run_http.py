@@ -308,15 +308,19 @@ def _tar(*members):
 class _FakeCp:
     """Stands in for the `docker cp` Popen: `stdout` is what the stream yields."""
 
-    def __init__(self, stdout, returncode=0, stderr=b"", hang=False):
+    def __init__(self, stdout, returncode=0, stderr=b"", hang=False, running=False):
         self.stdout = stdout if hasattr(stdout, "read") else io.BytesIO(stdout)
-        self._rc, self._err, self._hang = returncode, stderr, hang
+        self._rc, self._err, self._hang, self._running = returncode, stderr, hang, running
         self.returncode = None
         self.killed = False
 
     def kill(self):
         self.killed = True
         self._hang = False
+
+    def poll(self):
+        # a copy that already wrote everything has exited; a stalled one is still running
+        return None if (self._hang or self._running) else self._rc
 
     def communicate(self, timeout=None):
         if self._hang:
@@ -346,9 +350,9 @@ def cp(monkeypatch):
 
 
 def test_seed_check_counts_a_file_and_stops_at_its_header(cp):
-    cp.streams["/data"] = _FakeCp(_tar(("data", "dir", 0), ("data/a.txt", "file", 5)))
+    cp.streams["/data"] = _FakeCp(_tar(("data", "dir", 0), ("data/a.txt", "file", 5)), running=True)
     assert run_http.seeded_volumes("c", "img", ["/data"]) == [("/data", 1)]
-    assert cp.streams["/data"].killed  # stopped early, no need to read the rest
+    assert cp.streams["/data"].killed  # stopped early: the still-running copy is killed
 
 
 def test_seed_check_a_symlink_counts_as_seeded(cp):
@@ -402,21 +406,24 @@ def test_seed_check_a_truncated_tar_with_exit_0_fails_closed(cp):
         run_http.seeded_volumes("c", "img", ["/data"])
 
 
+def _header(name, kind, size=0):
+    """One ustar header block built with TarInfo.tobuf: no payload is written or needed,
+    so a 4 GiB size costs 512 bytes on every Python version (issue #74)."""
+    info = _tarfile.TarInfo(name)
+    info.type = {"dir": _tarfile.DIRTYPE, "file": _tarfile.REGTYPE, "link": _tarfile.SYMTYPE}[kind]
+    info.size = size if kind == "file" else 0
+    if kind == "link":
+        info.linkname = "/real"
+    return info.tobuf(_tarfile.USTAR_FORMAT, "utf-8", "strict")
+
+
 class _HugeSeed(io.RawIOBase):
     """A tar stream whose second member claims 4 GiB; reading past its header is an error."""
 
     def __init__(self):
-        head = io.BytesIO()
-        with _tarfile.open(fileobj=head, mode="w") as tar:
-            d = _tarfile.TarInfo("data")
-            d.type = _tarfile.DIRTYPE
-            tar.addfile(d)
-            big = _tarfile.TarInfo("data/huge.bin")
-            big.size = 4 << 30  # 4 GiB, still a plain ustar header
-            tar.addfile(big)  # header only; no data written
-        self._head = head.getvalue()[:1024]  # exactly the two 512-byte headers
+        self._head = _header("data", "dir") + _header("data/huge.bin", "file", 4 << 30)
         self.pos = 0
-        self.limit = len(self._head) + 64 * 1024  # tolerance for tarfile's read-ahead
+        self.limit = len(self._head) + 64 * 1024  # tolerance for buffered read-ahead
 
     def readable(self):
         return True
@@ -430,9 +437,15 @@ class _HugeSeed(io.RawIOBase):
         return len(chunk)
 
 
+def test_the_huge_fixture_is_built_without_a_payload():
+    assert len(_HugeSeed()._head) == 1024
+    info = _tarfile.TarInfo.frombuf(_HugeSeed()._head[512:], "utf-8", "strict")
+    assert info.size == 4 << 30 and info.isfile()
+
+
 def test_seed_check_a_large_seed_is_found_without_reading_its_contents(cp):
     stream = _HugeSeed()
-    cp.streams["/data"] = _FakeCp(io.BufferedReader(stream))
+    cp.streams["/data"] = _FakeCp(io.BufferedReader(stream), running=True)
     assert run_http.seeded_volumes("c", "img", ["/data"]) == [("/data", 1)]
     assert stream.pos <= stream.limit
 
@@ -446,6 +459,136 @@ def test_seed_check_a_stalled_copy_times_out_and_fails_closed(cp, monkeypatch):
     with pytest.raises(run_http._Step, match=r"timeout: docker cp of VOLUME /data for the seed check exceeded 0.5 s"):
         run_http.seeded_volumes("c", "img", ["/data"], timeout=0.5)
     assert time.monotonic() - started < 20
+
+
+@pytest.mark.parametrize("kind,what", [("link", "a symlink"), ("file", "not a directory")])
+def test_seed_check_a_volume_path_that_is_not_a_directory_fails(cp, kind, what):
+    # issue #71: `ln -s /real /data; VOLUME /data` showed only the link, and the tmpfs
+    # would then hide /real's files
+    cp.streams["/data"] = _FakeCp(_header("data", kind) + b"\0" * 1024)
+    with pytest.raises(run_http._Step, match=f"VOLUME /data is {what} in the image; a declared VOLUME "
+                                             "must be a real directory"):
+        run_http.seeded_volumes("c", "img", ["/data"])
+
+
+def test_seed_check_long_names_in_pax_and_gnu_records_are_followed(cp):
+    deep = "data/" + "/".join(["d" * 60] * 4)  # > 100 characters: needs a long-name record
+    buf = io.BytesIO()
+    for fmt in (_tarfile.PAX_FORMAT, _tarfile.GNU_FORMAT):
+        buf = io.BytesIO()
+        with _tarfile.open(fileobj=buf, mode="w", format=fmt) as tar:
+            for name in ("data", deep):
+                info = _tarfile.TarInfo(name)
+                info.type = _tarfile.DIRTYPE
+                tar.addfile(info)
+        cp.streams["/data"] = _FakeCp(buf.getvalue())
+        assert run_http.seeded_volumes("c", "img", ["/data"]) == []
+        with_file = io.BytesIO()
+        with _tarfile.open(fileobj=with_file, mode="w", format=fmt) as tar:
+            d = _tarfile.TarInfo("data")
+            d.type = _tarfile.DIRTYPE
+            tar.addfile(d)
+            f = _tarfile.TarInfo(deep + "/f.txt")
+            f.size = 3
+            tar.addfile(f, io.BytesIO(b"abc"))
+        cp.streams["/data"] = _FakeCp(with_file.getvalue(), running=True)
+        assert run_http.seeded_volumes("c", "img", ["/data"]) == [("/data", 1)]
+
+
+def test_seed_check_an_oversized_metadata_record_fails_closed(cp):
+    info = _tarfile.TarInfo("././@LongLink")
+    info.type = _tarfile.GNUTYPE_LONGNAME
+    info.size = run_http.SEED_MAX_META + 1
+    cp.streams["/data"] = _FakeCp(_header("data", "dir") + info.tobuf(_tarfile.USTAR_FORMAT, "utf-8", "strict"))
+    with pytest.raises(run_http._Step, match="metadata record"):
+        run_http.seeded_volumes("c", "img", ["/data"])
+
+
+class _ManyDirs(io.RawIOBase):
+    """`count` directory headers then the end-of-archive marker, generated on the fly."""
+
+    def __init__(self, count):
+        self.blocks = iter([_header("data", "dir")]
+                           + [None] * count + [b"\0" * 512, b"\0" * 512])
+        self.n, self.buf = 0, b""
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        while len(self.buf) < len(b):
+            block = next(self.blocks, b"")
+            if block is None:
+                self.n += 1
+                block = _header(f"data/d{self.n}", "dir")
+            if not block:
+                break
+            self.buf += block
+        chunk, self.buf = self.buf[:len(b)], self.buf[len(b):]
+        b[:len(chunk)] = chunk
+        return len(chunk)
+
+
+def test_seed_check_ordinary_empty_directories_still_pass(cp):
+    cp.streams["/data"] = _FakeCp(io.BufferedReader(_ManyDirs(500)))
+    assert run_http.seeded_volumes("c", "img", ["/data"]) == []
+
+
+def test_seed_check_a_directory_heavy_archive_fails_at_the_cap_with_bounded_memory(cp):
+    # issue #73: 400,000 empty directories took ~70 s and 223 MB RSS with tarfile's member list
+    import time
+    import tracemalloc
+    cp.streams["/data"] = _FakeCp(io.BufferedReader(_ManyDirs(400_000)), running=True)
+    tracemalloc.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(run_http._Step, match=f"more than {run_http.SEED_MAX_ENTRIES} entries"):
+            run_http.seeded_volumes("c", "img", ["/data"])
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 << 20, peak  # constant memory: no list of members
+    assert time.monotonic() - started < 30
+    assert cp.streams["/data"].killed
+
+
+def test_seed_check_just_under_the_cap_is_empty(cp, monkeypatch):
+    monkeypatch.setattr(run_http, "SEED_MAX_ENTRIES", 1000)
+    cp.streams["/data"] = _FakeCp(io.BufferedReader(_ManyDirs(999)))  # + the root = 1000
+    assert run_http.seeded_volumes("c", "img", ["/data"]) == []
+    cp.streams["/data"] = _FakeCp(io.BufferedReader(_ManyDirs(1000)), running=True)
+    with pytest.raises(run_http._Step, match="more than 1000 entries"):
+        run_http.seeded_volumes("c", "img", ["/data"])
+
+
+def test_seed_check_an_interrupt_kills_a_running_copy_at_once(cp, monkeypatch):
+    # issue #72: cleanup used to wait up to 30 s in communicate() before killing
+    import time
+    proc = _REAL_POPEN([sys.executable, "-c",
+                        "import sys,time; sys.stdout.buffer.write(b'\\0'*0); sys.stdout.flush(); time.sleep(60)"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    cp.streams["/data"] = lambda: proc
+
+    def interrupted(stream, path):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(run_http, "_scan_archive", interrupted)
+    started = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        run_http.seeded_volumes("c", "img", ["/data"])
+    assert time.monotonic() - started < 3
+    assert proc.poll() is not None and proc.returncode < 0  # killed, not waited for
+
+
+def test_an_interrupt_in_the_seed_check_still_removes_the_check_container(docker, tmp_path, monkeypatch):
+    docker.volumes = '{"/data":{}}'
+
+    def interrupted(container, image, volumes, timeout=120):
+        docker.calls.append(["docker", "seed-check", container])
+        raise KeyboardInterrupt
+    monkeypatch.setattr(run_http, "seeded_volumes", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _drive(tmp_path)
+    assert _kinds(docker) == ["build", "image volumes", "seed-check", "rm"]
 
 
 def test_a_seed_check_error_stops_before_the_service_and_removes_the_check(docker, tmp_path, monkeypatch):
@@ -1000,4 +1143,106 @@ def test_e2e_empty_directories_at_a_volume_are_not_seeded(tmp_path):
     finally:
         subprocess.run(["docker", "rm", "-fv", name], capture_output=True)
         subprocess.run(["docker", "rmi", "-f", image], capture_output=True)
+    assert _left_over() == [] and _volumes() - before == set()
+
+
+
+def _build(tmp_path, tag, dockerfile):
+    ctx = tmp_path / tag.replace("/", "_").replace(":", "_")
+    ctx.mkdir()
+    (ctx / "Dockerfile").write_text(dockerfile)
+    done = subprocess.run(["docker", "build", "-q", "-t", tag, str(ctx)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+@e2e
+@pytest.mark.parametrize("dockerfile,volumes,expected", [
+    ("RUN mkdir /real && echo seed > /real/f && ln -s /real /data\nVOLUME /data\n",
+     ["/data"], "VOLUME /data is a symlink in the image"),
+    ("RUN echo seed > /real-file && ln -s /real-file /data\nVOLUME /data\n",
+     ["/data"], "VOLUME /data is a symlink in the image"),
+    ("RUN mkdir -p /real-srv/data && echo seed > /real-srv/data/f && ln -s /real-srv /srv2\nVOLUME /srv2/data\n",
+     ["/srv2/data"], None),  # a symlinked parent is followed by docker cp: the file is seen
+])
+def test_e2e_symlinked_volume_paths_are_caught(tmp_path, dockerfile, volumes, expected):
+    image = f"bench-catalog/seed-link-{os.urandom(3).hex()}:local"
+    _build(tmp_path, image, "FROM python:3.12.11-slim-bookworm\n" + dockerfile)
+    name = f"bench-http-t{os.urandom(6).hex()}-seed"
+    before = _volumes()
+    try:
+        if expected:
+            with pytest.raises(run_http._Step, match=expected):
+                run_http.seeded_volumes(name, image, volumes)
+        else:
+            assert run_http.seeded_volumes(name, image, volumes) == [(volumes[0], 1)]
+        inspect = subprocess.run(["docker", "inspect", "--format", "{{.State.Status}} {{.HostConfig.NetworkMode}}",
+                                  name], capture_output=True, text=True).stdout.split()
+        assert inspect == ["created", "none"]  # never started, no network
+    finally:
+        subprocess.run(["docker", "rm", "-fv", name], capture_output=True)
+        subprocess.run(["docker", "rmi", "-f", image], capture_output=True)
+    assert _left_over() == [] and _volumes() - before == set()
+
+
+@e2e
+def test_e2e_a_symlinked_volume_fails_the_cell_before_running_with_no_leftovers(tmp_path):
+    catalog = tmp_path / "cat"
+    shutil.copytree(CATALOG, catalog)
+    impl = catalog / IMPL
+    (impl / "stdlib-server-default.dockerfile").unlink(missing_ok=True)
+    (impl / "stdlib-server.dockerfile").write_text(
+        "FROM python:3.12.11-slim-bookworm\nCOPY server.py /app/server.py\n"
+        "RUN mkdir /real && echo seed > /real/f && ln -s /real /data\nVOLUME /data\n"
+        'CMD ["python3", "/app/server.py"]\n')
+    before = _volumes()
+    run = subprocess.run([sys.executable, str(ROOT / "tools" / "run_http.py"), str(catalog), IMPL,
+                          "--endpoint", "json", "--out", str(tmp_path / "o")], capture_output=True, text=True)
+    assert run.returncode == 1, run.stdout + run.stderr
+    doc = json.loads((tmp_path / "o" / "result.json").read_text())
+    assert doc["reason"].startswith("seed check of VOLUME /data: VOLUME /data is a symlink"), doc["reason"]
+    assert _left_over() == [] and _volumes() - before == set()
+
+
+@e2e
+def test_e2e_sigterm_during_a_slow_seed_copy_stops_quickly_with_no_leftovers(tmp_path):
+    """issue #72: SIGTERM while `docker cp` streams. A PATH shim makes `docker cp` emit one
+    directory header and then stall; everything else is the real Docker."""
+    import shutil as _sh
+    import signal
+    import time
+    real = _sh.which("docker")
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    header = _header("data", "dir")
+    (tmp_path / "head.bin").write_bytes(header)
+    (shim / "docker").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = cp ]; then\n'
+        f'  cat "{tmp_path / "head.bin"}"; exec sleep 120\n'
+        "fi\n"
+        f'exec "{real}" "$@"\n')
+    (shim / "docker").chmod(0o755)
+    before = _volumes()
+    env = dict(os.environ, PATH=f"{shim}:{os.environ['PATH']}")
+    proc = subprocess.Popen([sys.executable, str(ROOT / "tools" / "run_http.py"), str(CATALOG), IMPL,
+                             "--endpoint", "json", "--variant", "volume-seeded", "--out", str(tmp_path / "o")],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    try:
+        for _ in range(240):
+            ps = subprocess.run(["docker", "ps", "-aq", "--filter", "name=bench-http-.*-seed"],
+                                capture_output=True, text=True)
+            if ps.stdout.strip():
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError("the seed check never started")
+        time.sleep(1)
+        proc.send_signal(signal.SIGTERM)
+        started = time.monotonic()
+        assert proc.wait(timeout=30) == 128 + signal.SIGTERM
+        assert time.monotonic() - started < 10
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
     assert _left_over() == [] and _volumes() - before == set()

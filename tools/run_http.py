@@ -272,49 +272,40 @@ class _Terminated(BaseException):
     """SIGTERM arrived during run_container; raised so that `finally` cleans up."""
 
 
-class _TailReader:
-    """File-like wrapper that counts bytes and keeps the last 1024 read."""
-
-    def __init__(self, raw):
-        self.raw, self.total, self.tail = raw, 0, b''
-
-    def read(self, n=-1):
-        data = self.raw.read(n)
-        self.total += len(data)
-        self.tail = (self.tail + data)[-1024:]
-        return data
-
-    def drain(self, limit):
-        left = limit
-        while left > 0:
-            chunk = self.read(min(65536, left))
-            if not chunk:
-                return
-            left -= len(chunk)
-        raise ValueError(f'more than {limit} bytes after the last directory header')
-
-    def complete(self):
-        return self.total >= 1024 and self.total % 512 == 0 and self.tail == b'\0' * 1024
-
-
 # `docker cp` stderr for a path the image does not have; only this counts as "empty".
 _MISSING_PATH_RE = re.compile(r'Could not find the file .+ in container ')
+
+# Bounds of the seed check (spec 013 R-10): entries read per VOLUME path, bytes of one
+# pax or GNU long-name record, and bytes after the end-of-archive marker.
+SEED_MAX_ENTRIES = 50000
+SEED_MAX_META = 1 << 20
+SEED_MAX_TRAILER = 1 << 20
+_BLOCK = 512
+
+
+class _SeedVerdict(Exception):
+    """Raised by the archive scan with the final reason (`str`) or a count (`int`)."""
 
 
 def seeded_volumes(container, image, volumes, timeout=120):
     """[(path, entries)] for declared VOLUME paths where the image ships files (spec 013 R-10).
 
     Creates (never starts) `container` from `image` with the service's mounts and
-    reads `docker cp <container>:<path> -` as a tar stream. A path counts as seeded
-    as soon as one entry below it is not a directory (a file, a link, a device...);
-    reading stops at that entry's header, so a large file's contents are never
-    read. A tree of empty directories is not seeded: the service may create them in
-    its tmpfs. Fail closed: only `docker cp`'s "Could not find the file" error means
-    the image has nothing there; any other nonzero exit, a malformed or truncated
-    tar, or more than `timeout` seconds per path raises _Step. The caller removes
-    the container.
+    `--network none`, and reads `docker cp <container>:<path> -` as a tar stream with
+    a small block parser that keeps no list of entries (memory stays constant):
+
+    * the first entry is the path itself; if it is not a directory (a symlink, which
+      would let the tmpfs hide the link's target, or a file), the cell fails;
+    * a path is seeded as soon as one entry below it is not a directory; reading
+      stops at that header, so a file's contents are never read;
+    * a tree of empty directories is not seeded, and must end as a complete archive
+      (two zero blocks); more than SEED_MAX_ENTRIES entries fail;
+    * only `docker cp`'s "Could not find the file" error means the image has nothing
+      there; any other nonzero exit, malformed or truncated archive, or more than
+      `timeout` seconds per path raises _Step.
+
+    The caller removes the container.
     """
-    import tarfile
     import threading
     try:
         made = subprocess.run(http_runtime.seed_check_create_args(container, image, volumes),
@@ -325,14 +316,89 @@ def seeded_volumes(container, image, volumes, timeout=120):
         raise _Step(f'docker create of the volume seed check failed (exit {made.returncode})')
     seeded = []
     for path in volumes:
-        found = _seeded_entries(path, container, timeout, tarfile, threading)
+        found = _seeded_entries(path, container, timeout, threading)
         if found:
             seeded.append((path, found))
     return seeded
 
 
-def _seeded_entries(path, container, timeout, tarfile, threading):
-    """Non-directory entries under `path` in the image (capped at 100), or _Step."""
+def _read_exact(stream, n):
+    data = b''
+    while len(data) < n:
+        chunk = stream.read(n - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def _skip(stream, n):
+    while n > 0:
+        chunk = stream.read(min(n, 65536))
+        if not chunk:
+            raise ValueError('truncated archive (data ends inside an entry)')
+        n -= len(chunk)
+
+
+def _scan_archive(stream, path):
+    """Walk a tar stream block by block; raise _SeedVerdict(count) or ValueError.
+
+    Only typeflags matter: directories (`5`) are counted and skipped, the pax (`x`,
+    `g`) and GNU long-name (`L`, `K`) records are skipped (bounded), anything else
+    below the root is a seeded entry. No member list is kept.
+    """
+    import tarfile
+    entries = 0
+    first = True
+    while True:
+        header = _read_exact(stream, _BLOCK)
+        if len(header) < _BLOCK:
+            raise ValueError('truncated archive (no end-of-archive marker)')
+        if header == b'\0' * _BLOCK:
+            second = _read_exact(stream, _BLOCK)
+            if second != b'\0' * _BLOCK:
+                raise ValueError('truncated archive (one zero block instead of two)')
+            trailer = 0
+            while True:  # whatever follows must be zero padding, and not much of it
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                if chunk.strip(b'\0'):
+                    raise ValueError('data after the end-of-archive marker')
+                trailer += len(chunk)
+                if trailer > SEED_MAX_TRAILER:
+                    raise ValueError(f'more than {SEED_MAX_TRAILER} bytes after the end-of-archive marker')
+            if first:
+                raise ValueError('empty archive (not even the path itself)')
+            raise _SeedVerdict(0)
+        try:
+            info = tarfile.TarInfo.frombuf(header, 'utf-8', 'surrogateescape')
+        except tarfile.HeaderError as e:
+            raise ValueError(f'bad header: {e}') from None
+        kind = info.type
+        if kind in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+            if info.size > SEED_MAX_META:
+                raise ValueError(f'a metadata record of {info.size} bytes exceeds {SEED_MAX_META}')
+            _skip(stream, -(-info.size // _BLOCK) * _BLOCK)
+            continue
+        entries += 1
+        if entries > SEED_MAX_ENTRIES:
+            raise _SeedVerdict(f'more than {SEED_MAX_ENTRIES} entries')
+        if first:
+            first = False
+            if kind != tarfile.DIRTYPE:
+                what = 'a symlink' if kind == tarfile.SYMTYPE else 'a hard link' if kind == tarfile.LNKTYPE \
+                    else 'not a directory'
+                raise _SeedVerdict(f'VOLUME {path} is {what} in the image; a declared VOLUME must be a '
+                                   'real directory (point the VOLUME at the target directory instead)')
+        elif kind != tarfile.DIRTYPE:
+            raise _SeedVerdict(1)  # stop at the header: the data is never read
+        if info.size:
+            _skip(stream, -(-info.size // _BLOCK) * _BLOCK)
+
+
+def _seeded_entries(path, container, timeout, threading):
+    """1 if the image ships something under `path`, 0 if not, else _Step (fail closed)."""
     proc = subprocess.Popen(http_runtime.copy_out_args(container, path),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     timed_out = []
@@ -342,47 +408,41 @@ def _seeded_entries(path, container, timeout, tarfile, threading):
         proc.kill()
     timer = threading.Timer(timeout, expire)
     timer.start()
-    entries, stopped_early, tar_error = 0, False, None
-    stream = _TailReader(proc.stdout)
+    verdict, scan_error, completed = None, None, False
     try:
         try:
-            with tarfile.open(fileobj=stream, mode='r|') as tar:
-                for member in tar:
-                    below = '/' in member.name.strip('/')
-                    if below and not member.isdir():
-                        entries += 1
-                        stopped_early = True  # one header is enough: never read the data
-                        break
-            if not stopped_early:
-                # only directory headers: the stream must end as a complete archive does
-                # (whole 512-byte blocks, ending in two zero blocks); a cut stream does not
-                stream.drain(limit=1 << 20)
-                if not stream.complete():
-                    tar_error = 'truncated archive (no end-of-archive marker)'
-        except (tarfile.TarError, OSError, EOFError, ValueError) as e:
-            tar_error = e
+            _scan_archive(proc.stdout, path)
+        except _SeedVerdict as v:
+            verdict = v.args[0]
+        except (ValueError, OSError) as e:
+            scan_error = e
+        completed = True
     finally:
         timer.cancel()
-        if stopped_early:
+        # anything but a fully read archive (an early stop, an error, an interrupt such as
+        # SIGTERM or Ctrl-C): kill the copy now instead of waiting for it
+        if not (completed and verdict == 0 and scan_error is None) and proc.poll() is None:
             proc.kill()
         try:
-            _, err = proc.communicate(timeout=30)
+            _, err = proc.communicate(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
             _, err = proc.communicate()
     if timed_out:
         raise _Step(f'timeout: docker cp of VOLUME {path} for the seed check exceeded {timeout:g} s')
-    if stopped_early:
-        return entries
+    if isinstance(verdict, int) and verdict:
+        return verdict
     message = (err or b'').decode('utf-8', 'replace').strip()
-    if proc.returncode:
+    if proc.returncode and proc.returncode > 0:
         if _MISSING_PATH_RE.search(message):
             return 0  # the image has nothing at this path
         last = message.splitlines()[-1] if message else 'no message'
         raise _Step(f'docker cp of VOLUME {path} for the seed check failed '
                     f'(exit {proc.returncode}): {last}')
-    if tar_error is not None:
-        raise _Step(f'docker cp of VOLUME {path} for the seed check returned an unreadable tar: {tar_error}')
+    if isinstance(verdict, str):
+        raise _Step(f'seed check of VOLUME {path}: {verdict}')
+    if scan_error is not None:
+        raise _Step(f'docker cp of VOLUME {path} for the seed check returned an unreadable tar: {scan_error}')
     return 0
 
 

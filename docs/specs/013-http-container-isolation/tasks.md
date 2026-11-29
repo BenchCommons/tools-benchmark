@@ -12,4 +12,5 @@ Spec: [spec.md](spec.md). Plan: [plan.md](plan.md). Issue: #62. Signed Conventio
 - [x] 7a Declared volumes as bounded tmpfs, `docker rm -fv` (R-10, acceptance 3a); fixture variants `volume`, `volume-wrong`, `volume-bad-port`.
 - [x] 7b Seeded VOLUME paths fail before running (never-started seed check), one path rule (`//`, system and Docker-managed destinations), forwarder image without `VOLUME`, clear inspect timeouts (R-10, R-10a); fixture `volume-seeded`.
 - [x] 7c Seed check fails closed on `docker cp` errors, malformed or truncated tar and timeouts; stops at the first file header; empty directories are not seeded (R-10 step 3).
+- [x] 7d Issues #71 to #74: symlinked VOLUME refused, copy killed at once on early stop or interrupt, constant-memory parser with an entry cap, payload-free 4 GiB fixture.
 - [ ] 8 After #59 merges: rebase onto the default branch and retarget the PR.
