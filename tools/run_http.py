@@ -4,11 +4,14 @@
     python3 tools/run_http.py <catalog-dir> <implementation-dir> --endpoint json
         [--variant default] [--out DIR] [--build-timeout 1800]
         [--start-timeout 120] [--date-delay 3]
+        [--memory 1g] [--cpus 2] [--pids-limit 512] [--forwarder-image IMAGE]
 
 Reference path for the server model, not the benchmarker: it builds the
-variant's image, starts it as a named container with the config `port`
-published on a free local port, waits until it answers HTTP, verifies the endpoint
-untimed and always kills the container. `<implementation-dir>` is a directory
+variant's image, starts it as a named container on an internal network with
+no way out (no capabilities, read-only root, memory, CPU and pid limits, see
+spec 013), publishes the config `port` on a free local port through a small
+forwarder container, waits until it answers HTTP, verifies the endpoint
+untimed and always removes both containers and the network. `<implementation-dir>` is a directory
 relative to the catalog root that holds `benchmark_config.json` (for example
 `Go/gin`); catalog ids are not resolved here. Writes raw.txt (the BENCH_
 marker line) and result.json to --out. Exit 0 only when the endpoint is
@@ -27,7 +30,8 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import time  # noqa: E402
-from docker_util import free_port, kill_container  # noqa: E402
+from docker_util import free_port, kill_container, remove_network  # noqa: E402
+import http_runtime  # noqa: E402
 from toolset.benchmark.test_types import http_type  # noqa: E402
 
 VARIANT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
@@ -80,6 +84,12 @@ def validate_args(args):
             raise SystemExit(f'--{name.replace("_", "-")} must be a finite positive number')
     if not math.isfinite(args.date_delay) or args.date_delay < 0:
         raise SystemExit('--date-delay must be a finite number, 0 or more')
+    try:
+        http_runtime.Limits(args.memory, args.cpus, args.pids_limit)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    if not re.fullmatch(r'[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+', args.forwarder_image):
+        raise SystemExit('--forwarder-image must be a tagged image such as python:3.12.11-slim-bookworm')
 
 
 def main(argv, fetch=http_type.fetch):
@@ -92,6 +102,14 @@ def main(argv, fetch=http_type.fetch):
     ap.add_argument('--build-timeout', type=float, default=1800)
     ap.add_argument('--start-timeout', type=float, default=120)
     ap.add_argument('--date-delay', type=float, default=3.0)
+    ap.add_argument('--memory', default=http_runtime.DEFAULT_MEMORY,
+                    help='memory limit of the service container, swap included (default 1g)')
+    ap.add_argument('--cpus', type=float, default=http_runtime.DEFAULT_CPUS,
+                    help='CPU limit of the service container (default 2)')
+    ap.add_argument('--pids-limit', type=int, default=http_runtime.DEFAULT_PIDS,
+                    help='process limit of the service container (default 512)')
+    ap.add_argument('--forwarder-image', default=http_runtime.FORWARDER_IMAGE,
+                    help='stock Python image that runs tools/http_forward.py')
     args = ap.parse_args(argv)
     validate_args(args)
 
@@ -144,31 +162,55 @@ def run_container(args, impl, framework, test, fetch):
     if not os.path.isfile(dockerfile):
         return http_type.Outcome(http_type.FAILED, f'dockerfile not found: {os.path.basename(dockerfile)}'), None
     image = 'bench-catalog/' + re.sub(r'[^a-z0-9._-]', '-', f'{framework}-{args.variant}'.lower()) + ':local'
-    name = f'bench-http-{uuid.uuid4().hex[:12]}'
+    run_id = uuid.uuid4().hex[:12]
+    name, forwarder, network = f'bench-http-{run_id}', f'bench-http-{run_id}-fwd', f'bench-http-net-{run_id}'
+    limits = http_runtime.Limits(args.memory, args.cpus, args.pids_limit)
     host_port = free_port()
     url = f'http://127.0.0.1:{host_port}'
-    started = False
+    created = []  # what exists and must be cleaned up: 'network', 'service', 'forwarder'
+
+    def docker(cmd, timeout=60, what=None):
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if done.returncode:
+            raise _Step(f'{what or cmd[1]} failed (exit {done.returncode})'
+                        + (f': {done.stderr.strip().splitlines()[-1]}' if done.stderr.strip() else ''))
+
     try:
         build = subprocess.run(['docker', 'build', '-q', '-t', image, '-f', dockerfile, impl],
                                stdout=subprocess.DEVNULL, timeout=args.build_timeout)
         if build.returncode:
             return http_type.Outcome(http_type.FAILED, f'build failed (exit {build.returncode})'), None
-        started = True
-        run = subprocess.run(['docker', 'run', '-d', '--rm', '--name', name,
-                              '-p', f'127.0.0.1:{host_port}:{port}', image],
-                             capture_output=True, text=True, timeout=60)
-        if run.returncode:
-            return http_type.Outcome(http_type.FAILED, f'docker run failed (exit {run.returncode})'), None
+        created.append('network')
+        docker(http_runtime.network_create_args(network), what='docker network create')
+        created.append('service')
+        docker(http_runtime.service_args(name, image, network, limits), what='docker run')
+        created.append('forwarder')
+        # pulling the forwarder image the first time can be slow
+        docker(http_runtime.forwarder_create_args(forwarder, host_port, port, args.forwarder_image),
+               timeout=600, what='docker create')
+        docker(http_runtime.network_connect_args(network, forwarder), what='docker network connect')
+        docker(http_runtime.start_args(forwarder), what='docker start')
         route = test[http_type.ENDPOINTS[args.endpoint].url_key]
         if not wait_until_serving(url + route, args.endpoint, fetch, args.start_timeout):
             return http_type.Outcome(
                 http_type.FAILED, f'no HTTP response on port {port} within {args.start_timeout:g} s'), None
         return http_type.verify_cell(args.endpoint, url, test, fetch, args.date_delay), url
+    except _Step as e:
+        return http_type.Outcome(http_type.FAILED, str(e)), None
     except subprocess.TimeoutExpired as e:
         return http_type.Outcome(http_type.FAILED, f'timeout: {e.cmd[1]} exceeded {e.timeout:g} s'), None
     finally:
-        if started:
+        # always: both containers, then the network (it cannot go while a container is on it)
+        if 'service' in created:
             kill_container(name)
+        if 'forwarder' in created:
+            kill_container(forwarder)
+        if 'network' in created:
+            remove_network(network)
+
+
+class _Step(Exception):
+    """A docker step of run_container failed; the message is the failure reason."""
 
 
 if __name__ == '__main__':
