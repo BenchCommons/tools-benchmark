@@ -21,6 +21,7 @@ key) exit 1. Nothing is timed: no load is applied and no timing key is written.
 import argparse
 import json
 import math
+import ntpath
 import os
 import re
 import subprocess
@@ -63,6 +64,40 @@ def dockerfile_for(framework, variant, test):
     if isinstance(override, str) and override:
         return override
     return f'{framework}.dockerfile' if variant == 'default' else f'{framework}-{variant}.dockerfile'
+
+
+def resolve_dockerfile(impl, name):
+    """(path, None) for a Dockerfile name inside `impl`, or (None, reason) (spec 011 R-12).
+
+    The name comes from the catalog (the `dockerfile` override, or the
+    `framework` field through the TechEmpower naming), and `docker build -f`
+    accepts a file outside the build context. So the name must be a plain
+    relative path: not absolute, no `..` segment, no NUL, no backslash, and the
+    file's real path, after symlinks, must stay inside the real `impl`.
+    """
+    if not isinstance(name, str) or not name:
+        return None, 'dockerfile name must be a non-empty string'
+    if '\0' in name or '\\' in name:
+        return None, f'dockerfile {name!r} must not contain NUL or backslash'
+    # ntpath: a drive (`C:x`, `C:\\x`) is never relative to the directory, on any host OS
+    if os.path.isabs(name) or name.startswith('~') or ntpath.splitdrive(name)[0]:
+        return None, f'dockerfile {name!r} must be relative to the implementation directory'
+    if '..' in name.split('/'):
+        return None, f'dockerfile {name!r} must not contain .. segments'
+    if name.endswith('/'):
+        return None, f'dockerfile {name!r} must name a file, not a directory (no trailing /)'
+    path = os.path.join(impl, name)
+    real_impl = os.path.realpath(impl)
+    real = os.path.realpath(path)
+    try:
+        inside = os.path.commonpath([real_impl, real]) == real_impl and real != real_impl
+    except ValueError:  # different drives on Windows, or mixed absolute and relative paths
+        inside = False
+    if not inside:
+        return None, f'dockerfile {name!r} resolves outside the implementation directory'
+    if not os.path.isfile(real):
+        return None, f'dockerfile not found: {name}'
+    return path, None
 
 
 def resolve_impl(root, rel):
@@ -159,9 +194,9 @@ def run_container(args, impl, framework, test, fetch):
     port = test.get('port')
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         return http_type.Outcome(http_type.FAILED, 'benchmark_config.json: port must be an integer 1-65535'), None
-    dockerfile = os.path.join(impl, dockerfile_for(framework, args.variant, test))
-    if not os.path.isfile(dockerfile):
-        return http_type.Outcome(http_type.FAILED, f'dockerfile not found: {os.path.basename(dockerfile)}'), None
+    dockerfile, problem = resolve_dockerfile(impl, dockerfile_for(framework, args.variant, test))
+    if problem:  # nothing is built or started (spec 011 R-12)
+        return http_type.Outcome(http_type.FAILED, problem), None
     image = 'bench-catalog/' + re.sub(r'[^a-z0-9._-]', '-', f'{framework}-{args.variant}'.lower()) + ':local'
     run_id = uuid.uuid4().hex[:12]
     name, forwarder, network = f'bench-http-{run_id}', f'bench-http-{run_id}-fwd', f'bench-http-net-{run_id}'
