@@ -599,6 +599,79 @@ def test_merge_fails_closed_on_an_unknown_source_commit(bad):
         merge_results.merge([one])
 
 
+def _with(result, **catalog):
+    result["catalog"].update(catalog)
+    return result
+
+
+def test_merge_dirty_is_unknown_when_any_input_tree_was_not_inspected():
+    unknown = _result("a", SHA_A, lock="unlocked", dirty=None)
+    clean = _result("b", SHA_A)
+    assert merge_results.merge([unknown, clean])["catalog"]["dirty"] is None
+    # an unknown tree is not hidden by a dirty one: the merge does not claim to know
+    dirty = _result("c", SHA_A, lock="dirty", dirty=True)
+    assert merge_results.merge([unknown, dirty])["catalog"]["dirty"] is None
+    assert merge_results.merge([unknown, clean])["catalog"]["lock"] == "unlocked"
+    for odd in ("yes", 1, [], {}):
+        bad = _with(_result("d", SHA_A), dirty=odd)
+        assert merge_results.merge([bad, clean])["catalog"]["dirty"] is None
+
+
+def test_merge_dirty_is_known_only_when_every_input_knows_it():
+    assert merge_results.merge([_result("a", SHA_A), _result("b", SHA_A)])["catalog"]["dirty"] is False
+    one_dirty = _result("c", SHA_A, lock="dirty", dirty=True)
+    assert merge_results.merge([_result("a", SHA_A), one_dirty])["catalog"]["dirty"] is True
+
+
+def test_merge_refuses_different_contract_versions():
+    other = _with(_result("b", SHA_A), contractVersion=2)
+    with pytest.raises(cs.CatalogError, match="different contract versions: 1, 2"):
+        merge_results.merge([_result("a", SHA_A), other])
+
+
+@pytest.mark.parametrize("bad", [None, "1", True, 1.0, [1]])
+def test_merge_refuses_a_missing_or_non_integer_contract_version(bad):
+    broken = _with(_result("b", SHA_A), contractVersion=bad)
+    with pytest.raises(cs.CatalogError, match="contractVersion is missing or not an integer"):
+        merge_results.merge([_result("a", SHA_A), broken])
+    del broken["catalog"]["contractVersion"]
+    with pytest.raises(cs.CatalogError, match="contractVersion is missing or not an integer"):
+        merge_results.merge([broken])
+
+
+def test_merge_refuses_results_judged_against_different_locks():
+    moved = _with(_result("b", SHA_A), lockedCommit=SHA_B)
+    with pytest.raises(cs.CatalogError, match="different locks"):
+        merge_results.merge([_result("a", SHA_A), moved])
+    # the lock moved from "none" to a commit: also a difference
+    unlocked = _with(_result("c", SHA_A, lock="unlocked"), lockedCommit=None)
+    with pytest.raises(cs.CatalogError, match="different locks: None"):
+        merge_results.merge([_result("a", SHA_A), unlocked])
+
+
+@pytest.mark.parametrize("bad", ["abc", "A" * 40, SHA_A + "\n", 5, True])
+def test_merge_refuses_a_malformed_locked_commit(bad):
+    broken = _with(_result("b", SHA_A), lockedCommit=bad)
+    with pytest.raises(cs.CatalogError, match="lockedCommit is malformed"):
+        merge_results.merge([broken])
+
+
+def test_merge_keeps_the_agreed_contract_version_and_locked_commit():
+    merged = merge_results.merge([_result("a", SHA_A), _result("b", SHA_A)])["catalog"]
+    assert merged["contractVersion"] == 1 and merged["lockedCommit"] == SHA_A
+
+
+def test_merge_cli_refuses_a_contract_version_conflict_and_writes_nothing(tmp_path, capsys):
+    paths = []
+    for n, version in enumerate((1, 2)):
+        p = tmp_path / f"r{n}.json"
+        p.write_text(json.dumps(_with(_result(f"g{n}", SHA_A), contractVersion=version)))
+        paths.append(str(p))
+    out = tmp_path / "out"
+    assert merge_results.main(["--out", str(out), "--by-cell", *paths]) == 1
+    assert "different contract versions" in capsys.readouterr().out and not out.exists()
+
+
 def test_merge_rejects_a_non_string_catalog_name_without_crashing():
     bad = _result("a", SHA_A)
     bad["catalog"]["name"] = ["x"]

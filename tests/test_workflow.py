@@ -2,7 +2,7 @@ import pathlib
 
 import pytest
 
-yaml = pytest.importorskip("yaml")
+import yaml  # pinned in requirements-dev.txt; a missing PyYAML must fail, not skip the workflow guards
 
 WF = pathlib.Path(__file__).parent.parent / ".github" / "workflows" / "benchmark-round.yml"
 

@@ -407,9 +407,12 @@ def merge_provenance(items):
     Results of the same catalog must come from the same, known source commit
     (spec 012 R-9); anything else raises CatalogError: a different commit, a
     commit that is missing or malformed (unknown source identity never counts as
-    equal), a different catalog, or a mix of inputs with and without `catalog`.
-    Inputs that all lack `catalog` (results from before spec 012) merge as before.
-    The merged `lock` is the weakest one (`unlocked` over `dirty` over `locked`).
+    equal), a different catalog, a different or non-integer `contractVersion`, a
+    different or malformed `lockedCommit` (the runs were judged against different
+    locks), or a mix of inputs with and without `catalog`. Inputs that all lack
+    `catalog` (results from before spec 012) merge as before. The merged `lock` is
+    the weakest one (`unlocked` over `dirty` over `locked`); the merged `dirty` is
+    None when any input's tree state is unknown, else True if any input was dirty.
     """
     found = [c for c in items if isinstance(c, dict)]
     if not found:
@@ -434,10 +437,31 @@ def merge_provenance(items):
     if len(commits) > 1:
         raise CatalogError(f"cannot merge results of catalog {found[0].get('name')!r} from "
                            f"different source commits: {', '.join(commits)}")
+    name = found[0]['name']
+    raw_versions = [c.get('contractVersion') for c in found]
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in raw_versions):
+        raise CatalogError(f'cannot merge results of catalog {name!r}: a contractVersion is '
+                           f'missing or not an integer ({", ".join(map(repr, raw_versions))})')
+    versions = set(raw_versions)
+    if len(versions) > 1:
+        raise CatalogError(f'cannot merge results of catalog {name!r} recorded under different '
+                           f'contract versions: {", ".join(map(str, sorted(versions)))}')
+    raw_locked = [c.get('lockedCommit') for c in found]
+    if any(v is not None and not (isinstance(v, str) and COMMIT_RE.fullmatch(v)) for v in raw_locked):
+        raise CatalogError(f'cannot merge results of catalog {name!r}: a lockedCommit is malformed')
+    locked = set(raw_locked)
+    if len(locked) > 1:
+        raise CatalogError(f'cannot merge results of catalog {name!r} that were judged against '
+                           f'different locks: {", ".join(sorted(map(str, locked)))}')
     order = (LOCKED, DIRTY, UNLOCKED)
     # a lock value this code does not know counts as the weakest one and is written as such
     rank = [order.index(c['lock']) if c.get('lock') in order else 2 for c in found]
     merged = dict(found[0])
     merged['lock'] = order[max(rank)]
-    merged['dirty'] = True if any(c.get('dirty') for c in found) else found[0].get('dirty')
+    # dirty is known only if every input knew it; one uninspected tree makes the merge unknown
+    states = [c.get('dirty') for c in found]
+    if any(not isinstance(d, bool) for d in states):
+        merged['dirty'] = None
+    else:
+        merged['dirty'] = any(states)
     return merged
