@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import types
@@ -369,6 +370,67 @@ def test_describe_takes_name_and_contract_from_catalog_json():
     assert got["name"] == "algorithms" and got["contractVersion"] == 1
 
 
+# --- reading a catalog checkout never runs a program named by its own git config ---
+
+def _booby_trapped_repo(tmp_path, key, value, attributes=None):
+    repo = tmp_path / "evil"
+    sha = _repo(repo, {"README.md": "x\n", ".gitattributes": attributes or ""})
+    _git(repo, "config", "--local", key, value)
+    (repo / "README.md").write_text("changed so that status has work to do\n")
+    return repo, sha
+
+
+@pytest.mark.parametrize("key,attributes", [
+    ("core.fsmonitor", None),
+    ("filter.trap.clean", "README.md filter=trap\n"),
+    ("diff.external", None),
+    ("core.hooksPath", None),
+    ("core.pager", None),
+    ("include.path", None),
+])
+def test_a_catalog_git_config_cannot_run_a_program_in_the_toolset(tmp_path, key, attributes):
+    marker = tmp_path / "pwned"
+    command = f"touch {marker}; cat" if key.startswith("filter") else f"touch {marker}"
+    repo, sha = _booby_trapped_repo(tmp_path, key, command, attributes)
+    commit, dirty = cs.checkout_state(str(repo))
+    assert (commit, dirty) == (sha, None)  # HEAD is readable, the tree is not inspected
+    lock = tmp_path / "lock.json"
+    lock.write_text(json.dumps(_locked(sha)))
+    got = cs.describe(str(repo), "ssg", str(lock))
+    assert got["commit"] == sha and got["lock"] == "unlocked" and got["dirty"] is None
+    assert cs.verify(_locked(sha), "ssg", str(repo))
+    with pytest.raises(cs.CatalogError, match="cannot tell whether the tree is clean"):
+        cs.materialize(_locked(sha), "ssg", str(repo), remote=str(repo))
+    assert not marker.exists()
+
+
+def test_the_git_hardening_overrides_a_program_even_when_config_is_plain(tmp_path):
+    marker = tmp_path / "pwned"
+    repo = tmp_path / "r"
+    sha = _repo(repo)
+    # a program named by core.fsmonitor, forced through the environment instead of the repo file
+    env_key = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor",
+               "GIT_CONFIG_VALUE_0": f"touch {marker}"}
+    for k, v in env_key.items():
+        os.environ[k] = v
+    try:
+        assert cs.checkout_state(str(repo)) == (sha, False)
+    finally:
+        for k in env_key:
+            del os.environ[k]
+    assert not marker.exists()
+
+
+def test_ordinary_clone_config_is_plain(tmp_path):
+    remote = tmp_path / "remote"
+    _repo(remote)
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(remote), str(clone))
+    _git(clone, "config", "user.name", "someone")
+    _git(clone, "config", "commit.gpgsign", "true")
+    assert cs.checkout_state(str(clone))[1] is False
+
+
 # --- toolset wiring: --catalog-dir, lang_root, results.json (spec 012 R-4, R-8) ---
 
 def _args(**kw):
@@ -513,6 +575,19 @@ def test_merge_fails_closed_on_an_unknown_source_commit(bad):
         merge_results.merge([one])
 
 
+def test_merge_rejects_a_non_string_catalog_name_without_crashing():
+    bad = _result("a", SHA_A)
+    bad["catalog"]["name"] = ["x"]
+    with pytest.raises(cs.CatalogError, match="is not a string"):
+        merge_results.merge([bad, _result("b", SHA_A)])
+
+
+def test_merge_writes_an_unknown_lock_value_as_unlocked():
+    weird = _result("a", SHA_A, lock="weird")
+    merged = merge_results.merge([weird, _result("b", SHA_A)])
+    assert merged["catalog"]["lock"] == "unlocked"
+
+
 def test_merge_cli_refuses_unknown_commits_and_writes_nothing(tmp_path, capsys):
     paths = []
     for n in range(2):
@@ -613,6 +688,16 @@ def test_launcher_mounts_an_explicit_catalog_dir_read_only(tmp_path):
     assert str(catalog) not in main[-4:]
 
 
+def test_launcher_accepts_the_equals_form_with_spaces_in_both_paths(tmp_path):
+    catalog = tmp_path / "my catalog"
+    catalog.mkdir()
+    run, calls = _run_launcher(tmp_path, f"--catalog-dir={catalog}", "--catalog=ssg", "--test", "hugo")
+    assert run.returncode == 0, run.stderr
+    assert [f"{catalog}:/catalog:ro" in c for c in calls] == [True, True]
+    assert calls[0][-3:] == ["/catalog", "--catalog", "ssg"]
+    assert calls[-1][-2:] == ["--catalog-dir", "/catalog"] and "--catalog=ssg" in calls[-1]
+
+
 def test_launcher_new_needs_a_writable_catalog_and_help_needs_none(tmp_path):
     catalog = tmp_path / "c"
     catalog.mkdir()
@@ -654,6 +739,10 @@ def test_the_index_check_runs_in_an_isolated_container_before_the_toolset(tmp_pa
     assert check[check.index("--cap-drop") + 1] == "ALL"
     assert "no-new-privileges" in check[check.index("--security-opt") + 1]
     assert "--read-only" in check and "--pids-limit" in check and "--memory" in check
+    assert check[check.index("--tmpfs") + 1] == "/tmp"
+    assert re.fullmatch(r"\d+:\d+", check[check.index("--user") + 1])
+    envs = [check[i + 1] for i, a in enumerate(check) if a == "-e"]
+    assert envs == ["HOME=/tmp"]
     assert "docker.sock" not in joined and not any(a == "-e" and "TOKEN" in b
                                                    for a, b in zip(check, check[1:]))
     # the catalog and every tool path are mounted read-only, and the whole tool checkout is not

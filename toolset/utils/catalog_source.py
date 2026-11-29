@@ -132,13 +132,41 @@ def resolve_root(fw_root, catalog_dir=None):
     return os.path.abspath(catalog_dir) if catalog_dir else os.path.join(fw_root, 'frameworks')
 
 
+# git settings that can make git run a program named by a repository's own config.
+# They are overridden on every call, so a catalog's .git/config cannot use them.
+_GIT_HARDENING = ('-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+                  '-c', 'core.sshCommand=false', '-c', 'protocol.ext.allow=never',
+                  '-c', 'safe.directory=*')
+
+# Local repository config a catalog's .git may carry. Anything else (filter.*,
+# diff.*, merge.*, include*, core.pager, alias.*, url.*, ...) can name a program
+# that `git status` or another read would run, so the working tree is not
+# inspected (dirty is None) and the checkout is never reported as locked.
+_PLAIN_CONFIG = re.compile(
+    r'core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|'
+    r'precomposeunicode|symlinks)=.*'
+    r'|core\.(autocrlf|eol|safecrlf|longpaths)=.*'
+    r'|remote\.[^.=\s]+\.(url|fetch|tagopt|prune)=.*'
+    r'|branch\.[^=\s]+\.(remote|merge|rebase)=.*'
+    r'|(user\.(name|email|signingkey)|commit\.gpgsign|tag\.gpgsign|gc\.auto|protocol\.version'
+    r'|pull\.(rebase|ff)|fetch\.prune|init\.defaultbranch)=.*')
+
+
 def _git(root, *args, timeout=300):
     env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
     try:
-        return subprocess.run(['git', '-C', root, *args], capture_output=True, text=True,
-                              timeout=timeout, env=env)
+        return subprocess.run(['git', *_GIT_HARDENING, '-C', root, *args], capture_output=True,
+                              text=True, timeout=timeout, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(args, 1, '', str(e))
+
+
+def _plain_config(root):
+    """True when the checkout's own git config has only plain keys (see _PLAIN_CONFIG)."""
+    listing = _git(root, 'config', '--local', '--no-includes', '--list')
+    if listing.returncode:
+        return False
+    return all(_PLAIN_CONFIG.fullmatch(line) for line in listing.stdout.splitlines() if line)
 
 
 def checkout_state(root):
@@ -146,7 +174,10 @@ def checkout_state(root):
 
     (None, None) when `root` is not itself the top level of a git checkout; a
     directory inside another repository (for example a plain frameworks/ folder
-    inside the tool checkout) must not report the parent's commit.
+    inside the tool checkout) must not report the parent's commit. `dirty` is
+    None when the tree was not inspected: the git call failed, or the checkout's
+    config is not plain (see _PLAIN_CONFIG) and `git status` could run a
+    program from it. Nothing in the catalog is executed to learn the commit.
     """
     if not os.path.isdir(root):
         return None, None
@@ -156,6 +187,8 @@ def checkout_state(root):
     head = _git(root, 'rev-parse', 'HEAD')
     if head.returncode:
         return None, None
+    if not _plain_config(root):
+        return head.stdout.strip(), None
     status = _git(root, '--no-optional-locks', 'status', '--porcelain')
     dirty = bool(status.stdout.strip()) if not status.returncode else None
     return head.stdout.strip(), dirty
@@ -180,6 +213,9 @@ def verify(lock, catalog_id, root):
         problems.append(f"{root}: HEAD is {commit}, the lock pins {entry['commit']}")
     if dirty:
         problems.append(f'{root}: has uncommitted changes')
+    elif dirty is None:
+        problems.append(f'{root}: cannot tell whether the tree is clean (git failed or the '
+                        'checkout config is not plain)')
     return problems
 
 
@@ -203,6 +239,9 @@ def materialize(lock, catalog_id, dest, remote=None):
             raise CatalogError(f'{dest} exists and is not a git checkout; move it or pass --dest')
         if dirty:
             raise CatalogError(f'{dest} has uncommitted changes; not touching it')
+        if dirty is None:
+            raise CatalogError(f'{dest}: cannot tell whether the tree is clean (git failed or the '
+                               'checkout config is not plain); not touching it')
         if commit == wanted:
             return dest
     else:
@@ -301,7 +340,8 @@ def describe(root, catalog_id=None, lock_path=None):
     `commit` is what `git rev-parse HEAD` reports in `root`, never the lock's
     value. `lock` is `locked` (HEAD is the locked commit, clean), `dirty` (HEAD
     is the locked commit with local changes) or `unlocked` (anything else:
-    another commit, no lock entry, no readable lock or not a git checkout).
+    another commit, no lock entry, no readable lock, not a git checkout, or a
+    tree that could not be inspected).
     Never raises: a catalog that cannot run is refused by `preflight`, not here.
     """
     name, version = catalog_id or 'ssg', None
@@ -322,7 +362,7 @@ def describe(root, catalog_id=None, lock_path=None):
         locked = get_entry(load_lock(lock_path), name)['commit']
     except CatalogError:
         pass
-    if commit is not None and commit == locked:
+    if commit is not None and commit == locked and dirty is not None:
         state = DIRTY if dirty else LOCKED
     else:
         state = UNLOCKED
@@ -372,7 +412,9 @@ def merge_provenance(items):
                                f'commit is unknown ({commit!r}), so it cannot be shown to match')
     by_name = {}
     for c in found:
-        by_name.setdefault(c.get('name'), []).append(c)
+        if not isinstance(c.get('name'), str):
+            raise CatalogError(f"cannot merge results: catalog name {c.get('name')!r} is not a string")
+        by_name.setdefault(c['name'], []).append(c)
     if len(by_name) > 1:
         raise CatalogError('cannot merge results of different catalogs: '
                            + ', '.join(sorted(map(str, by_name))))
@@ -381,8 +423,9 @@ def merge_provenance(items):
         raise CatalogError(f"cannot merge results of catalog {found[0].get('name')!r} from "
                            f"different source commits: {', '.join(commits)}")
     order = (LOCKED, DIRTY, UNLOCKED)
-    worst = max(found, key=lambda c: order.index(c['lock']) if c.get('lock') in order else 2)
+    # a lock value this code does not know counts as the weakest one and is written as such
+    rank = [order.index(c['lock']) if c.get('lock') in order else 2 for c in found]
     merged = dict(found[0])
-    merged['lock'] = worst.get('lock', UNLOCKED)
+    merged['lock'] = order[max(rank)]
     merged['dirty'] = True if any(c.get('dirty') for c in found) else found[0].get('dirty')
     return merged
