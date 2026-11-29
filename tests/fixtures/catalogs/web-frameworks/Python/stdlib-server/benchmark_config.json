@@ -13,6 +13,28 @@
       "database": "None", "framework": "stdlib-server", "language": "Python",
       "display_name": "stdlib-server (wrong json body)", "notes": "", "versus": ""
     },
+    "probe": {
+      "json_url": "/json",
+      "port": 8080, "approach": "Realistic", "classification": "Micro",
+      "database": "None", "framework": "stdlib-server", "language": "Python",
+      "display_name": "stdlib-server (isolation probe)", "notes": "", "versus": ""
+    },
+    "volume": {
+      "json_url": "/json", "port": 8080, "framework": "stdlib-server", "language": "Python",
+      "display_name": "stdlib-server (declares VOLUME /data)"
+    },
+    "volume-wrong": {
+      "json_url": "/json", "port": 8080, "framework": "stdlib-server", "language": "Python",
+      "display_name": "stdlib-server (VOLUME /data, wrong body)"
+    },
+    "volume-seeded": {
+      "json_url": "/json", "port": 8080, "framework": "stdlib-server", "language": "Python",
+      "display_name": "stdlib-server (ships files at VOLUME /data)"
+    },
+    "volume-bad-port": {
+      "json_url": "/json", "port": 9090, "framework": "stdlib-server", "language": "Python",
+      "display_name": "stdlib-server (VOLUME /data, never answers on 9090)"
+    },
     "bad-port": {
       "json_url": "/json", "port": 9090, "framework": "stdlib-server", "language": "Python"
     }

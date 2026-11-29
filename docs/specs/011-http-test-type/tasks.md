@@ -10,3 +10,4 @@ Spec: [spec.md](spec.md). Plan: [plan.md](plan.md). Issue: #58. One commit per t
 - [x] 6 Fixture catalog `tests/fixtures/catalogs/web-frameworks/` and Docker E2E; CI job `catalog-http-e2e` (acceptance 4).
 - [x] 7 Docs: spec 010 (R-12 row, Out of scope), spec 010 plan status, `docs/specs/ROADMAP.md`, README section.
 - [x] 8 Final check: `ruff check toolset tests tools`, `pytest -q`, `compileall`, E2E, acceptance 5 diff.
+- [x] 9 Container isolation (R-11), specified and implemented in spec 013 (issue #62).
