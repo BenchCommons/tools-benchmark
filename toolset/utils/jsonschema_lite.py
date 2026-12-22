@@ -2,7 +2,7 @@
 
 Supported keywords: type, enum, const, required, properties,
 additionalProperties (bool or schema), items, minItems, minLength, minimum,
-pattern, allOf, if/then and $ref to "#/$defs/..." or to an entry of the optional
+pattern, allOf, anyOf, if/then and $ref to "#/$defs/..." or to an entry of the optional
 registry (a catalog schema references the base schema that way, spec 010 R-10).
 Unknown keywords are ignored. validate() returns "<json pointer>: <message>"
 items; an empty list means valid.
@@ -86,6 +86,9 @@ def _walk(value, schema, root, path, out, registry=None, seen=()):
         if 'items' in schema:
             for i, item in enumerate(value):
                 _walk(item, schema['items'], root, f"{path}/{i}", out, registry, seen)
+    if 'anyOf' in schema and not any(
+            not validate(value, sub, root, registry) for sub in schema['anyOf']):
+        out.append(f"{where}: matches none of the anyOf alternatives")
     for sub in schema.get('allOf', []):
         _walk(value, sub, root, path, out, registry, seen)
     if 'if' in schema and not validate(value, schema['if'], root, registry):
