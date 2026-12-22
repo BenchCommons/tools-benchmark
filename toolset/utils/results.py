@@ -35,7 +35,7 @@ PROTOCOL_REASON = 'protocol: verification markers missing before STARTTIME'
 # Run-level keys a --parse keeps from the stored results.json: they describe
 # how the run was made, which raw.txt cannot tell.
 STORED_RUN_KEYS = ('suite', 'profile', 'resources', 'protocol', 'environment',
-                   'generators', 'imageBuild', 'quality')
+                   'generators', 'imageBuild', 'quality', 'catalog')
 # Per-result keys a --parse keeps from the stored result.
 STORED_RESULT_KEYS = ('noisy', 'attempts', 'resources')
 # Failure reasons decided by the container outcome, not by raw.txt.
@@ -549,11 +549,15 @@ class Results:
             env = dict(env, quality=self.quality_environment)
         toRet['environment'] = env
         toRet['generators'] = self.__generators()
+        toRet['catalog'] = getattr(self.config, 'catalog', None)
         toRet['imageBuild'] = self.__image_build()
         if getattr(self, 'quality', None):
             toRet['quality'] = self.quality
         # --parse: what the stored run recorded wins over this process's config
         toRet.update(getattr(self, '_stored_run', None) or {})
+        if hasattr(self, '_stored_run') and 'catalog' not in self._stored_run:
+            # a run stored before spec 012 has no provenance, and this checkout is not it
+            toRet['catalog'] = None
 
         return toRet
 
@@ -577,7 +581,8 @@ class Results:
         if not fw_root:
             return None
         return environment.generator_versions(
-            fw_root, self.frameworks, self.__docker_client())
+            fw_root, self.frameworks, self.__docker_client(),
+            catalog_root=getattr(self.config, 'lang_root', None))
 
     def __image_build(self):
         return {t.name: t.image_build

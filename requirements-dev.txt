@@ -3,4 +3,5 @@ docker==7.1.0
 psutil==7.0.0
 requests==2.33.0
 pytest==9.0.3
+PyYAML==6.0.4
 ruff==0.11.8

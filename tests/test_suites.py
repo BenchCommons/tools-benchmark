@@ -287,6 +287,10 @@ def test_suite_abort_stops_on_first_cell(monkeypatch, tmp_path, exc):
 def _cell_fake(monkeypatch, tmp_path):
     import types
     monkeypatch.setenv('FWROOT', str(tmp_path))
+    # the catalog preflight has its own tests (tests/test_catalog_source.py)
+    monkeypatch.setattr(run_tests.catalog_source, 'preflight', lambda *a, **k: {
+        'name': 'ssg', 'commit': None, 'contractVersion': 1, 'lock': 'unlocked',
+        'lockedCommit': None, 'dirty': None})
     seen = []
 
     class FB:
